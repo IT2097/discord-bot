@@ -22,7 +22,11 @@ from __future__ import annotations
 import os
 import re
 
+import asyncio
+
 import discord
+
+import channel_billing
 
 COMMUNITY_CATEGORY_NAME = os.getenv("COMMUNITY_CATEGORY_NAME", "コミュニティ")
 OWNER_FORUM_CATEGORY_NAME = os.getenv("OWNER_FORUM_CATEGORY_NAME", "発信チャンネル")
@@ -220,14 +224,37 @@ class ChannelRequestPanel(discord.ui.View):
         await _report_error(interaction, error)
 
 
-def _request_embed(kind: str, user: discord.abc.User, name: str, body: str, where: str) -> discord.Embed:
+def _request_embed(
+    kind: str, user: discord.abc.User, name: str, body: str, where: str, extra_fee: int = 0
+) -> discord.Embed:
     embed = discord.Embed(title=f"📝 {_KIND_LABEL[kind]}の作成リクエスト：{name}", description=body)
     embed.add_field(name="作る場所", value=where, inline=True)
     embed.add_field(name="リクエストした人", value=user.mention, inline=True)
     embed.add_field(name="名前", value=name, inline=False)
+    embed.add_field(
+        name="追加料金",
+        value=f"2つ目以降のため、承認すると月{extra_fee:,}円が加算されます（次回の更新日から）" if extra_fee
+        else "なし（プレミアムプランに含まれる1つ目）",
+        inline=False,
+    )
     embed.set_footer(text=f"{_STATUS_PENDING}｜{user.id}")
     embed.set_thumbnail(url=user.display_avatar.url)
     return embed
+
+
+async def _extra_fee(user_id: int, kind: str) -> int:
+    """この人がもう1つ作ったときの追加料金（記録が読めないときは0として、承認のときに改めて計算する）。"""
+    try:
+        return await asyncio.to_thread(channel_billing.fee_if_added, str(user_id), kind)
+    except Exception as error:  # noqa: BLE001
+        print(f"追加料金の確認に失敗しました：{error}")
+        return 0
+
+
+def _fee_notice(fee: int) -> str:
+    if not fee:
+        return ""
+    return f"\n💳 2つ目以降のため、承認されると、次回の更新日から月額{fee:,}円が会費に加算されます。"
 
 
 class PostRequestModal(discord.ui.Modal, title="コミュニティの枠をリクエスト"):
@@ -267,15 +294,17 @@ class PostRequestModal(discord.ui.Modal, title="コミュニティの枠をリ�
                 f"{forum.mention} には、すでに「{name}」という枠があります。名前を変えて送ってください。", ephemeral=True
             )
             return
+        fee = await _extra_fee(interaction.user.id, KIND_POST)
         content, mentions = _admin_mention(guild)
         await admin_channel.send(
             content=content,
-            embed=_request_embed(KIND_POST, interaction.user, name, self.body_input.value.strip(), forum.mention),
+            embed=_request_embed(KIND_POST, interaction.user, name, self.body_input.value.strip(), forum.mention, fee),
             view=_decision_view(KIND_POST, interaction.user.id, forum.id),
             allowed_mentions=mentions,
         )
         await interaction.followup.send(
-            f"リクエストを送りました。運営が承認すると、{forum.mention} に「{name}」が作られます。結果はDMでもお知らせします。",
+            f"リクエストを送りました。運営が承認すると、{forum.mention} に「{name}」が作られます。結果はDMでもお知らせします。"
+            + _fee_notice(fee),
             ephemeral=True,
         )
 
@@ -306,18 +335,19 @@ class ChannelRequestModal(discord.ui.Modal, title="発信チャンネルをリ�
                 f"「{name}」という名前のチャンネルがすでにあります。名前を変えて送ってください。", ephemeral=True
             )
             return
+        fee = await _extra_fee(interaction.user.id, KIND_CHANNEL)
         content, mentions = _admin_mention(guild)
         await admin_channel.send(
             content=content,
             embed=_request_embed(
-                KIND_CHANNEL, interaction.user, name, self.body_input.value.strip(), f"「{category.name}」カテゴリ"
+                KIND_CHANNEL, interaction.user, name, self.body_input.value.strip(), f"「{category.name}」カテゴリ", fee
             ),
             view=_decision_view(KIND_CHANNEL, interaction.user.id, category.id),
             allowed_mentions=mentions,
         )
         await interaction.followup.send(
             f"リクエストを送りました。運営が承認すると、「{category.name}」に「{name}」チャンネルが作られます。"
-            "結果はDMでもお知らせします。",
+            "結果はDMでもお知らせします。" + _fee_notice(fee),
             ephemeral=True,
         )
 
@@ -370,7 +400,9 @@ def _webhook_username(name: str) -> str:
     return (name or "（名前なし）")[:80]
 
 
-async def _create_post(guild, forum: discord.ForumChannel, requester: discord.Member, name: str, body: str) -> str:
+async def _create_post(
+    guild, forum: discord.ForumChannel, requester: discord.Member, name: str, body: str
+) -> tuple[str, int]:
     """コミュニティのフォーラムに、リクエストした人の名前とアイコンで枠（投稿）を作る。リンクの文字を返す。"""
     webhook = await _forum_webhook(forum)
     starter = await webhook.send(
@@ -394,6 +426,7 @@ async def _create_post(guild, forum: discord.ForumChannel, requester: discord.Me
         except discord.HTTPException:
             pass
     link = thread.mention if thread is not None else f"「{name}」"
+    created_id = thread.id if thread is not None else starter.id  # フォーラムの投稿は、最初のメッセージのIDとスレッドのIDが同じ
 
     notice = _notice_channel(forum.category)
     if notice is not None:
@@ -402,12 +435,12 @@ async def _create_post(guild, forum: discord.ForumChannel, requester: discord.Me
             f"「{link}」\n\n**概要**\n{body[:1500]}",
             allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
         )
-    return link
+    return link, created_id
 
 
 async def _create_owner_forum(
     guild: discord.Guild, category: discord.CategoryChannel, requester: discord.Member, name: str, body: str
-) -> str:
+) -> tuple[str, int]:
     """
     発信チャンネルのカテゴリに、リクエストした人が主のフォーラムを作る。
     - 会員など：見る・返信はできるが、新しい投稿は作れない
@@ -436,7 +469,7 @@ async def _create_owner_forum(
         manage_channels=True,  # 主が自分でチャンネル名や投稿ガイドラインを変えられるようにする
     )
     forum = await category.create_forum(name=name[:100], topic=body[:4096] or None, overwrites=overwrites)
-    return forum.mention
+    return forum.mention, forum.id
 
 
 class ApproveRequestButton(
@@ -487,23 +520,39 @@ class ApproveRequestButton(
             if self.kind == KIND_POST:
                 if not isinstance(target, discord.ForumChannel):
                     raise RuntimeError("作る場所のフォーラムが見つかりません（削除された可能性があります）")
-                link = await _create_post(guild, target, requester, name, body)
+                link, created_id = await _create_post(guild, target, requester, name, body)
                 where = target.mention
             else:
                 if not isinstance(target, discord.CategoryChannel):
                     raise RuntimeError("発信チャンネルのカテゴリが見つかりません")
-                link = await _create_owner_forum(guild, target, requester, name, body)
+                link, created_id = await _create_owner_forum(guild, target, requester, name, body)
                 where = f"「{target.name}」"
         except (RuntimeError, discord.HTTPException) as error:
             await interaction.followup.send(f"作成できませんでした：{error}", ephemeral=True)
             return
 
         await _close_request(message, f"承認（{interaction.user.display_name}）", self.kind, self.user_id, self.target_id)
+
+        # 持っているチャンネル・枠として記録し、2つ目以降なら追加料金を Stripe の契約に反映する
+        billing_text = ""
+        dm_fee = ""
         try:
-            await requester.send(f"リクエストした「{name}」が承認され、{where} に作られました！ {link}")
+            await asyncio.to_thread(
+                channel_billing.register, self.kind, created_id, name, requester.id, requester.display_name
+            )
+            result = await asyncio.to_thread(channel_billing.sync, str(requester.id))
+            billing_text = "\n" + channel_billing.describe(result)
+            if result["status"] == "ok":
+                dm_fee = f"\n💳 追加料金：次回の更新日から、会費に月{result['monthly']:,}円が加算されます（チャンネル・枠の追加分）。"
+        except Exception as error:  # noqa: BLE001 - 作成はできているので、運営に知らせて手で直してもらう
+            print(f"チャンネルの記録・追加料金の反映に失敗しました：{error}")
+            billing_text = f"\n⚠️ 追加料金の確認・反映に失敗しました：{error}（`!追加料金同期 @会員` でやり直せます）"
+
+        try:
+            await requester.send(f"リクエストした「{name}」が承認され、{where} に作られました！ {link}{dm_fee}")
         except discord.HTTPException:
             pass
-        await interaction.followup.send(f"✅ 「{name}」を作成しました：{link}", ephemeral=True)
+        await interaction.followup.send(f"✅ 「{name}」を作成しました：{link}{billing_text}", ephemeral=True)
 
 
 class RejectRequestButton(
@@ -644,11 +693,13 @@ POST_PANEL_TEXT = (
     "📝 **コミュニティの枠の作成リクエスト**\n"
     "「趣味」「在宅ワーク」などに新しい枠（例：「ポーカー」）を作りたいときは、下のボタンからリクエストしてください。\n"
     "作る場所・枠の名前・説明を入力して送ると、運営が確認します。承認されると、あなたの名前で枠が作られ、チャンネル紹介でお知らせします。\n"
-    "※リクエストできるのは、プレミアムプラン（🌟）の方です"
+    "※リクエストできるのは、プレミアムプラン（🌟）の方です\n"
+    "※プレミアムプランには枠が1つ含まれます。2つ目以降は、1つにつき月額1,100円が会費に加算されます（次回の更新日から）"
 )
 CHANNEL_PANEL_TEXT = (
     "📝 **発信チャンネルの作成リクエスト**\n"
     "あなたが主になって発信するチャンネルを作りたいときは、下のボタンからリクエストしてください。\n"
     "チャンネルの名前と説明を入力して送ると、運営が確認します。承認されると、あなたが主のチャンネルが作られ、チャンネル紹介でお知らせします。\n"
-    "※リクエストできるのは、プレミアムプラン（🌟）の方です"
+    "※リクエストできるのは、プレミアムプラン（🌟）の方です\n"
+    "※プレミアムプランには発信チャンネルが1つ含まれます。2つ目以降は、1つにつき月額4,400円が会費に加算されます（次回の更新日から）"
 )

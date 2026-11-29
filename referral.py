@@ -59,6 +59,10 @@ STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
 PRICE_GENERAL = os.getenv("STRIPE_PRICE_GENERAL", "")
 PRICE_AFFILIATE = os.getenv("STRIPE_PRICE_AFFILIATE", "")
 PRICE_CREATOR = os.getenv("STRIPE_PRICE_CREATOR", "")
+# チャンネルの追加料金（月額）の価格ID。プランではないので、プランの判定・紹介特典の計算からは外す
+PRICE_EXTRA_POST = os.getenv("STRIPE_PRICE_EXTRA_POST", "")        # コミュニティ枠の追加 月1,100円
+PRICE_EXTRA_CHANNEL = os.getenv("STRIPE_PRICE_EXTRA_CHANNEL", "")  # 発信チャンネルの追加 月4,400円
+ADDON_PRICE_IDS = {p for p in (PRICE_EXTRA_POST, PRICE_EXTRA_CHANNEL) if p}
 REFERRAL_LINK_BASE = os.getenv("REFERRAL_LINK_BASE", "https://resense-inc.com/reje/")
 # 会員が自分でプラン変更・解約できる Stripe のカスタマーポータルのログインURL（任意。Discordと契約が結び付いていない人向け）
 PORTAL_LOGIN_URL = os.getenv("STRIPE_PORTAL_LOGIN_URL", "")
@@ -274,6 +278,8 @@ def issue_code(discord_id: str, name: str, email: str) -> dict:
 
 def _plan_of_price(price) -> str:
     price_id = _get(price, "id", default="")
+    if price_id in ADDON_PRICE_IDS:
+        return ""  # チャンネルの追加料金はプランではない
     if PRICE_CREATOR and price_id == PRICE_CREATOR:
         return PLAN_CREATOR
     if PRICE_AFFILIATE and price_id == PRICE_AFFILIATE:
@@ -485,6 +491,40 @@ def _period_end(subscription):
     return max(ends) if ends else _get(subscription, "cancel_at")
 
 
+def alive_subscriptions_of(discord_id: str) -> list:
+    """Discordと結び付いた、続いている契約（Stripe側のメタデータ → 契約者一覧 の順に探す）。"""
+    subscriptions = {}
+    try:  # Stripe側のメタデータで探す（いちばん確実）
+        found = _stripe().Subscription.search(query=f"metadata['discord_id']:'{int(discord_id)}'", limit=20)
+        subscriptions.update({s["id"]: s for s in found.auto_paging_iter()})
+    except Exception as error:  # noqa: BLE001 - 検索が使えないときは「契約者一覧」から探す
+        print(f"Stripeの契約の検索に失敗したので、契約者一覧から探します：{error}")
+        for row in _rows(SHEET_SUBSCRIBERS):
+            if row["DiscordID"] == str(discord_id) and row["StripeサブスクリプションID"]:
+                subscriptions[row["StripeサブスクリプションID"]] = _stripe().Subscription.retrieve(
+                    row["StripeサブスクリプションID"]
+                )
+    return [s for s in subscriptions.values() if _get(s, "status") in _ALIVE_STATUSES]
+
+
+def link_by_email(discord_id: str, email: str) -> list[str]:
+    """
+    メールアドレスでStripeの契約を探して、DiscordIDを結び付ける（前からいる会員用の !契約紐付け）。
+    結び付けた契約のプラン名のリストを返す（見つからなければ空）。
+    """
+    plans = []
+    email = (email or "").strip()
+    if not email:
+        return plans
+    for customer in _stripe().Customer.list(email=email, limit=10).auto_paging_iter():
+        for subscription in _stripe().Subscription.list(customer=customer["id"], status="all", limit=20).auto_paging_iter():
+            if _get(subscription, "status") not in _ALIVE_STATUSES:
+                continue
+            link_discord(subscription["id"], discord_id)
+            plans.append(_plan_of_subscription(subscription))
+    return plans
+
+
 def cancel_on_leave(discord_id: str) -> list[dict]:
     """
     サーバーから退出した人の、Discordと結び付いた契約を「今の支払い期間の終わりで解約」にする。
@@ -493,20 +533,7 @@ def cancel_on_leave(discord_id: str) -> list[dict]:
     """
     results = []
     with _lock:
-        subscriptions = {}
-        try:  # Stripe側のメタデータで探す（いちばん確実）
-            found = _stripe().Subscription.search(query=f"metadata['discord_id']:'{int(discord_id)}'", limit=20)
-            subscriptions.update({s["id"]: s for s in found.auto_paging_iter()})
-        except Exception as error:  # noqa: BLE001 - 検索が使えないときは「契約者一覧」から探す
-            print(f"Stripeの契約の検索に失敗したので、契約者一覧から探します：{error}")
-            for row in _rows(SHEET_SUBSCRIBERS):
-                if row["DiscordID"] == str(discord_id) and row["StripeサブスクリプションID"]:
-                    subscriptions[row["StripeサブスクリプションID"]] = _stripe().Subscription.retrieve(
-                        row["StripeサブスクリプションID"]
-                    )
-        for subscription in subscriptions.values():
-            if _get(subscription, "status") not in _ALIVE_STATUSES:
-                continue
+        for subscription in alive_subscriptions_of(discord_id):
             if not _get(subscription, "cancel_at_period_end"):
                 subscription = _stripe().Subscription.modify(
                     subscription["id"],
@@ -656,6 +683,8 @@ def _record_invoice(invoice):
 def _monthly_fee(subscription) -> int:
     """紹介者の毎月の会費（クレジットの上限に使う）。"""
     for item in _get(subscription, "items", "data", default=[]) or []:
+        if _get(item, "price", "id", default="") in ADDON_PRICE_IDS:
+            continue  # チャンネルの追加料金は会費に含めない
         amount = _get(item, "price", "unit_amount", default=0) or 0
         if amount:
             return int(amount) * int(_get(item, "quantity", default=1) or 1)
