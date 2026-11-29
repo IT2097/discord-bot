@@ -4,6 +4,7 @@ import os
 import asyncio
 import io
 import threading
+import typing
 from datetime import datetime, timedelta, timezone
 
 import discord
@@ -13,6 +14,7 @@ import match_views
 import match_store
 import match_records
 import forum_request
+import channel_billing
 import referral
 import referral_views
 import inquiry
@@ -1635,6 +1637,110 @@ async def post_plan_change_panel(ctx: commands.Context):
         await ctx.send("⚠️ RailwayのVariablesに STRIPE_API_KEY が無いため、まだプラン変更の画面を開けません。", delete_after=60)
 
 
+# ---------------------------------------------------------------------------
+# コミュニティ枠・発信チャンネルの追加料金（仕組みは channel_billing.py）
+# ---------------------------------------------------------------------------
+
+async def _forget_owned_channel(guild: discord.Guild, channel_id: int):
+    """持ち主のいるチャンネル・枠が削除されたら記録を消し、追加料金を数に合わせて減らす。"""
+    try:
+        owner_id = await asyncio.to_thread(channel_billing.mark_deleted, channel_id)
+        if owner_id is None:
+            return
+        result = await asyncio.to_thread(channel_billing.sync, owner_id)
+    except Exception as error:  # noqa: BLE001
+        print(f"削除したチャンネルの追加料金の更新に失敗しました：{error}")
+        return
+    log = find_id_sync_log_channel(guild)
+    if log is not None:
+        await log.send(
+            f"🗑️ <@{owner_id}> さんのチャンネル・枠が削除されました。{channel_billing.describe(result)}",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+@bot.command(name="契約紐付け")
+@is_admin()
+async def link_contract(ctx: commands.Context, member: discord.Member, email: str):
+    """
+    前からいる会員のDiscordアカウントと、Stripeの契約を結び付ける管理者向けコマンド。
+    結び付けると、プランのロールの自動切り替え・プラン変更ボタン・退出時の解約・チャンネルの追加料金が効く。
+    使い方：!契約紐付け @会員 メールアドレス（Stripeに登録したもの）
+    """
+    if not referral.is_configured():
+        await ctx.send("RailwayのVariablesに STRIPE_API_KEY が設定されていません。")
+        return
+    try:
+        plans = await asyncio.to_thread(referral.link_by_email, str(member.id), email)
+    except Exception as error:  # noqa: BLE001
+        await ctx.send(f"⚠️ エラーが発生しました：{error}")
+        return
+    if not plans:
+        await ctx.send(f"「{email}」で続いているStripeの契約が見つかりませんでした。メールアドレスを確認してください。")
+        return
+    await ctx.send(
+        f"✅ {member.mention} さんと、Stripeの契約（{'、'.join(plans)}）を結び付けました。プランのロールも合わせました。",
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+@bot.command(name="チャンネル登録")
+@is_admin()
+async def register_owned_channel(
+    ctx: commands.Context, channel: typing.Union[discord.Thread, discord.ForumChannel], member: discord.Member
+):
+    """
+    前からあるコミュニティの枠・発信チャンネルを、持ち主と一緒に「チャンネル管理」に登録する管理者向けコマンド。
+    使い方：!チャンネル登録 #チャンネルか枠 @持ち主
+    （登録したあと、持ち主の追加料金を数に合わせて反映する）
+    """
+    if isinstance(channel, discord.Thread) and isinstance(channel.parent, discord.ForumChannel):
+        category = channel.parent.category
+    elif isinstance(channel, discord.ForumChannel):
+        category = channel.category
+    else:
+        await ctx.send("コミュニティの枠（フォーラムの投稿）か、発信チャンネル（フォーラム）を指定してください。")
+        return
+    kind = forum_request.kind_for_category(category)
+    if kind is None:
+        await ctx.send(
+            f"「{forum_request.COMMUNITY_CATEGORY_NAME}」か「{forum_request.OWNER_FORUM_CATEGORY_NAME}」カテゴリの"
+            "チャンネル・枠を指定してください。"
+        )
+        return
+    if kind == forum_request.KIND_POST and not isinstance(channel, discord.Thread):
+        await ctx.send("コミュニティは、フォーラムではなく、その中の枠（投稿）を指定してください。")
+        return
+    try:
+        await asyncio.to_thread(
+            channel_billing.register, kind, channel.id, channel.name, member.id, member.display_name, "!チャンネル登録"
+        )
+        result = await asyncio.to_thread(channel_billing.sync, str(member.id))
+    except Exception as error:  # noqa: BLE001
+        await ctx.send(f"⚠️ エラーが発生しました：{error}")
+        return
+    await ctx.send(
+        f"✅ {channel.mention} を {member.mention} さんの{channel_billing.KIND_LABEL[kind]}として登録しました。\n"
+        f"{channel_billing.describe(result)}",
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
+@bot.command(name="追加料金同期")
+@is_admin()
+async def sync_channel_fees(ctx: commands.Context, member: discord.Member):
+    """その会員の追加料金を、持っているチャンネル・枠の数に合わせてStripeに反映し直す管理者向けコマンド。"""
+    try:
+        result = await asyncio.to_thread(channel_billing.sync, str(member.id))
+    except Exception as error:  # noqa: BLE001
+        await ctx.send(f"⚠️ エラーが発生しました：{error}")
+        return
+    await ctx.send(
+        f"{member.mention} さん：{channel_billing.describe(result)}",
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
 @bot.command(name="紹介特典付与")
 @is_admin()
 async def run_referral_rewards(ctx: commands.Context):
@@ -2483,6 +2589,9 @@ async def _forget_deleted_room(room_id: int, pair: list[str] | None):
 @bot.event
 async def on_guild_channel_delete(channel):
     """マッチングルーム（チャンネル）が削除されたら、マッチング履歴からも消す。"""
+    if isinstance(channel, discord.ForumChannel) and forum_request.kind_for_category(channel.category):
+        await _forget_owned_channel(channel.guild, channel.id)  # 発信チャンネルなら追加料金を減らす
+        return
     if not isinstance(channel, discord.TextChannel) or channel.category is None:
         return
     if not match_views._is_match_category(channel.category) or match_views.is_room_parent(channel):
@@ -2495,6 +2604,9 @@ async def on_guild_channel_delete(channel):
 async def on_raw_thread_delete(payload: discord.RawThreadDeleteEvent):
     """マッチングルーム（スレッド）が削除されたら、マッチング履歴からも消す。"""
     parent = bot.get_channel(payload.parent_id)
+    if isinstance(parent, discord.ForumChannel) and forum_request.kind_for_category(parent.category):
+        await _forget_owned_channel(parent.guild, payload.thread_id)  # コミュニティの枠なら追加料金を減らす
+        return
     if not match_views.is_room_parent(parent):
         return
     await _forget_deleted_room(payload.thread_id, None)
