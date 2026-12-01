@@ -526,6 +526,16 @@ def alive_subscriptions_of(discord_id: str) -> list:
     return [s for s in subscriptions.values() if _get(s, "status") in _ALIVE_STATUSES]
 
 
+def unlinked_subscribers() -> list[dict]:
+    """「契約者一覧」のうち、続いているのにDiscordと結び付いていない契約（!契約一括紐付け 用）。"""
+    with _lock:
+        return [
+            r for r in _rows(SHEET_SUBSCRIBERS)
+            if not r["DiscordID"] and r["StripeサブスクリプションID"]
+            and (r["状態"] in ("契約中", "お試し中", "支払い遅れ") or r["状態"].startswith("解約予定"))
+        ]
+
+
 def link_by_email(discord_id: str, email: str) -> list[str]:
     """
     メールアドレスでStripeの契約を探して、DiscordIDを結び付ける（前からいる会員用の !契約紐付け）。
