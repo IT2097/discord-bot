@@ -1659,6 +1659,126 @@ async def _forget_owned_channel(guild: discord.Guild, channel_id: int):
         )
 
 
+def _name_keys(text: str) -> set[str]:
+    """
+    名前を照らし合わせるための形にそろえる（全角半角・大文字小文字・空白・記号の違いを無視）。
+    「怜 大湯」と「大湯怜」のように、姓と名の順番が逆でも同じになるよう、両方の順番を返す。
+    """
+    import unicodedata
+
+    text = unicodedata.normalize("NFKC", str(text or "")).lower()
+    text = "".join(ch for ch in text if ch.isalnum() or ch.isspace())
+    tokens = text.split()
+    if not tokens:
+        return set()
+    return {"".join(tokens), "".join(reversed(tokens))}
+
+
+class BulkLinkView(discord.ui.View):
+    """「!契約一括紐付け」の確認ボタン（コマンドを打った管理者だけが押せる）。"""
+
+    def __init__(self, author_id: int, pairs: list[tuple[dict, discord.Member]]):
+        super().__init__(timeout=900)
+        self.author_id = author_id
+        self.pairs = pairs
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message("コマンドを打った管理者だけが押せます。", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="結び付ける", style=discord.ButtonStyle.primary)
+    async def run(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content=interaction.message.content + "\n\n⏳ 結び付けています…", view=None)
+        done, failed = 0, []
+        for row, member in self.pairs:
+            try:
+                await asyncio.to_thread(referral.link_discord, row["StripeサブスクリプションID"], str(member.id))
+                done += 1
+            except Exception as error:  # noqa: BLE001 - 1件失敗しても続ける
+                failed.append(f"・{row['名前']}：{error}")
+        message = f"✅ {done}件の契約をDiscordと結び付けました。プランのロールも合わせました。"
+        if failed:
+            message += f"\n⚠️ 失敗：{len(failed)}件\n" + "\n".join(failed)
+        await interaction.followup.send(message[:1900])
+
+    @discord.ui.button(label="やめる", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content=interaction.message.content + "\n\n取りやめました。", view=None)
+
+
+@bot.command(name="契約一括紐付け")
+@is_admin()
+async def bulk_link_contracts(ctx: commands.Context):
+    """
+    Discordと結び付いていないStripeの契約を、名前でDiscordのメンバーと照らし合わせて、まとめて結び付ける管理者向けコマンド。
+    Stripeの名前と、Discordの表示名・ユーザー名・会員シートの名前が（空白や姓名の順番を除いて）一致し、
+    相手が1人に決まるものだけを候補にする。一覧を確認して、ボタンを押したときだけ結び付ける。
+    見つからなかった人は、一覧のメールアドレスで !契約紐付け @会員 メールアドレス を打つ。
+    """
+    if not referral.is_configured():
+        await ctx.send("RailwayのVariablesに STRIPE_API_KEY が設定されていません。")
+        return
+    await ctx.send("結び付いていない契約を、Discordのメンバーと照らし合わせています…")
+    try:
+        rows = await asyncio.to_thread(referral.unlinked_subscribers)
+        sheet_members = await asyncio.to_thread(sheets_client.get_members)
+    except Exception as error:  # noqa: BLE001
+        await ctx.send(f"⚠️ エラーが発生しました：{error}")
+        return
+
+    # 名前 → Discordのメンバー（同じ名前が複数いる場合は、取り違えないよう候補にしない）
+    sheet_names = {m["discord_id"]: m["name"] for m in sheet_members if m.get("discord_id")}
+    index: dict[str, set[int]] = {}
+    for member in ctx.guild.members:
+        if member.bot:
+            continue
+        names = {member.display_name, member.name, member.global_name or "", sheet_names.get(str(member.id), "")}
+        for name in names:
+            for key in _name_keys(name):
+                index.setdefault(key, set()).add(member.id)
+
+    pairs, unmatched = [], []
+    for row in rows:
+        found = set()
+        for key in _name_keys(row["名前"]):
+            found |= index.get(key, set())
+        member = ctx.guild.get_member(next(iter(found))) if len(found) == 1 else None
+        if member is not None:
+            pairs.append((row, member))
+        else:
+            unmatched.append((row, len(found)))
+
+    if not rows:
+        await ctx.send("結び付いていない契約はありません。")
+        return
+    lines = [f"結び付いていない契約：{len(rows)}件"]
+    lines.append(f"\n**名前で見つかった（{len(pairs)}件）**")
+    lines += [f"・{r['名前']}（{r['プラン']}・{r['メールアドレス']}）→ {m.display_name}（@{m.name}）" for r, m in pairs] or ["・なし"]
+    lines.append(f"\n**見つからなかった（{len(unmatched)}件）** … `!契約紐付け @会員 メールアドレス` で結び付けてください")
+    lines += [
+        f"・{r['名前']}（{r['プラン']}・{r['メールアドレス']}）" + ("　※同じ名前が複数います" if n > 1 else "")
+        for r, n in unmatched
+    ] or ["・なし"]
+    text = "\n".join(lines)
+    view = BulkLinkView(ctx.author.id, pairs) if pairs else None
+    if len(text) > 1900:
+        await ctx.send(
+            f"結び付いていない契約：{len(rows)}件（名前で見つかった {len(pairs)}件／見つからなかった {len(unmatched)}件）"
+            "\n一覧が長いのでファイルにしました。内容を確認して、ボタンを押してください。",
+            file=discord.File(io.BytesIO(text.encode("utf-8")), filename="契約の結び付け.txt"),
+            view=view,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+    else:
+        await ctx.send(
+            text + ("\n\n内容を確認して、問題なければ「結び付ける」を押してください。" if pairs else ""),
+            view=view,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
 @bot.command(name="契約紐付け")
 @is_admin()
 async def link_contract(ctx: commands.Context, member: discord.Member, email: str):
