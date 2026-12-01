@@ -73,8 +73,14 @@ PREMIUM_ROLE_NAME = os.getenv("PREMIUM_ROLE_NAME", "🌟").strip()
 PLAN_GENERAL = "スタンダードプラン"
 PLAN_AFFILIATE = "アフィリエイトプラン"
 PLAN_CREATOR = "プレミアムプラン"
+PLAN_LEGACY = "旧会員プラン"  # 3プランになる前からの会員（月1,100円）。ロールなし・紹介特典なし
 REWARD_BY_PLAN = {PLAN_GENERAL: 500, PLAN_AFFILIATE: 750, PLAN_CREATOR: 1000}
-_PLAN_BY_AMOUNT = {2200: PLAN_GENERAL, 3300: PLAN_AFFILIATE, 4400: PLAN_CREATOR}
+# 金額でプランを見分ける（1,100円の「コミュニティ枠の追加」は価格IDで先に除外しているので、旧会員と混ざらない）
+_PLAN_BY_AMOUNT = {1100: PLAN_LEGACY, 2200: PLAN_GENERAL, 3300: PLAN_AFFILIATE, 4400: PLAN_CREATOR}
+# 同じStripeで扱っている、リジェ以外のサービスの金額（DFS Collective 月2,999円など）。契約者一覧には載せない
+OTHER_SERVICE_AMOUNTS = {
+    int(a) for a in os.getenv("OTHER_SERVICE_AMOUNTS", "2999").replace(" ", "").split(",") if a.isdigit()
+}
 REFERRER_PLANS = (PLAN_CREATOR, PLAN_AFFILIATE)  # 紹介特典を受け取れるプラン（先にあるほど優先）
 _NOT_REFERRER_PLAN = "紹介者が紹介特典の対象プラン（アフィリエイト・プレミアム）ではありません"
 
@@ -389,9 +395,22 @@ def handle_webhook(payload: bytes, signature: str) -> tuple[str, int]:
     return "ok", 200
 
 
+def _is_other_service(subscription) -> bool:
+    """リジェ以外のサービス（DFS Collective など）の契約か。"""
+    items = _get(subscription, "items", "data", default=[]) or []
+    amounts = [_get(i, "price", "unit_amount", default=0) for i in items if _get(i, "price", "id", default="") not in ADDON_PRICE_IDS]
+    return bool(amounts) and all(a in OTHER_SERVICE_AMOUNTS for a in amounts)
+
+
 def _record_subscription(subscription):
     """「契約者一覧」を更新する（サブスクリプション1つにつき1行）。"""
     subscription = _stripe().Subscription.retrieve(subscription["id"])  # 最新の状態を取り直す
+    if _is_other_service(subscription):
+        # リジェ以外の契約は載せない（前に載ってしまった行があれば消す）
+        for row in reversed(_rows(SHEET_SUBSCRIBERS)):
+            if row["StripeサブスクリプションID"] == subscription["id"]:
+                _sheet(SHEET_SUBSCRIBERS).delete_rows(row["_row"])
+        return
     customer = _customer(subscription["customer"])
     ended = _get(subscription, "ended_at") or _get(subscription, "canceled_at")
     item = {
