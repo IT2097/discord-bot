@@ -1694,11 +1694,17 @@ class BulkLinkView(discord.ui.View):
         done, failed = 0, []
         for row, member in self.pairs:
             try:
-                await asyncio.to_thread(referral.link_discord, row["StripeサブスクリプションID"], str(member.id))
+                await asyncio.to_thread(
+                    referral.link_discord, row["StripeサブスクリプションID"], str(member.id), False
+                )
                 done += 1
             except Exception as error:  # noqa: BLE001 - 1件失敗しても続ける
                 failed.append(f"・{row['名前']}：{error}")
-        message = f"✅ {done}件の契約をDiscordと結び付けました。プランのロールも合わせました。"
+        try:  # 入力シートへは最後にまとめて書き写す
+            await asyncio.to_thread(referral.mirror_to_input_sheet)
+        except Exception as error:  # noqa: BLE001
+            failed.append(f"・入力シートへの書き写し：{error}")
+        message = f"✅ {done}件の契約をDiscordと結び付けました。プランのロールも合わせ、入力シートにも契約の情報を書きました。"
         if failed:
             message += f"\n⚠️ 失敗：{len(failed)}件\n" + "\n".join(failed)
         await interaction.followup.send(message[:1900])

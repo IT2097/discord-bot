@@ -402,8 +402,12 @@ def _is_other_service(subscription) -> bool:
     return bool(amounts) and all(a in OTHER_SERVICE_AMOUNTS for a in amounts)
 
 
-def _record_subscription(subscription):
-    """「契約者一覧」を更新する（サブスクリプション1つにつき1行）。"""
+def _record_subscription(subscription, mirror: bool = True):
+    """
+    「契約者一覧」を更新する（サブスクリプション1つにつき1行）。
+    mirror=True なら、Discordと結び付いた人の分を「入力シート」にも書き写す
+    （まとめて処理するときは False にして、最後に mirror_to_input_sheet() を1回呼ぶ）。
+    """
     subscription = _stripe().Subscription.retrieve(subscription["id"])  # 最新の状態を取り直す
     if _is_other_service(subscription):
         # リジェ以外の契約は載せない（前に載ってしまった行があれば消す）
@@ -445,9 +449,88 @@ def _record_subscription(subscription):
     # Discordと結び付いている契約なら、プランに合わせてロールを付け外しする
     if item["DiscordID"]:
         _notify_roles(item["DiscordID"], item["プラン"], _get(subscription, "status") in _ALIVE_STATUSES)
+        if mirror:
+            try:
+                mirror_to_input_sheet({item["DiscordID"]})
+            except Exception as error:  # noqa: BLE001 - 書き写しに失敗しても、契約者一覧の記録は済んでいる
+                print(f"入力シートへの契約情報の書き写しに失敗しました：{error}")
 
 
 # ---------------------------------------------------------------------------
+# 「入力シート」への書き写し（DiscordIDで結び付け、その人の全部の行に契約の情報を書く）
+# ---------------------------------------------------------------------------
+
+INPUT_SHEET_NAME = os.getenv("SHEET_NAME", "入力シート")
+# 入力シートに足す列（見出しが無ければ、いちばん右に自動で足す）。左は入力シートの見出し、右は契約者一覧の見出し
+_MIRROR_COLUMNS = [
+    ("契約プラン", "プラン"),
+    ("契約状態", "状態"),
+    ("Stripeのメールアドレス", "メールアドレス"),
+    ("契約開始日", "開始日"),
+    ("Stripe顧客ID", "Stripe顧客ID"),
+]
+_ALIVE_LABELS = ("契約中", "お試し中", "支払い遅れ", "解約予定")
+
+
+def _best_contracts() -> dict[str, dict]:
+    """DiscordID → 入力シートに書く契約（続いている契約を優先し、その中で更新日時が新しいもの）。"""
+    best: dict[str, dict] = {}
+    for row in _rows(SHEET_SUBSCRIBERS):
+        discord_id = row["DiscordID"]
+        if not discord_id:
+            continue
+        rank = (row["状態"].startswith(_ALIVE_LABELS), row["更新日時"])
+        current = best.get(discord_id)
+        if current is None or rank > (current["状態"].startswith(_ALIVE_LABELS), current["更新日時"]):
+            best[discord_id] = row
+    return best
+
+
+def mirror_to_input_sheet(discord_ids: set[str] | None = None) -> int:
+    """
+    「契約者一覧」の契約の情報を、「入力シート」の同じDiscordIDの全部の行に書き写す。
+    discord_ids を渡したらその人だけ、None なら全員。書き換えたセルの数を返す。
+    """
+    import sheets_client
+
+    with _lock:
+        contracts = _best_contracts()
+        sheet = _sheet(SHEET_SUBSCRIBERS).spreadsheet.worksheet(INPUT_SHEET_NAME)
+        values = sheet.get_all_values()
+        if not values:
+            return 0
+        headers = [str(h).strip() for h in values[0]]
+        if sheets_client.HEADER_DISCORD_ID not in headers:
+            raise RuntimeError(f"「{INPUT_SHEET_NAME}」に「{sheets_client.HEADER_DISCORD_ID}」の列がありません。")
+        # 足りない見出しを、いちばん右に足す
+        missing = [h for h, _ in _MIRROR_COLUMNS if h not in headers]
+        if missing:
+            last = max(len(headers), max((len(r) for r in values), default=0))
+            while last > len(headers):
+                headers.append("")
+            if sheet.col_count < last + len(missing):
+                sheet.add_cols(last + len(missing) - sheet.col_count)
+            start = gspread.utils.rowcol_to_a1(1, last + 1)
+            sheet.update(range_name=start, values=[missing], value_input_option="RAW")
+            headers += missing
+        id_col = headers.index(sheets_client.HEADER_DISCORD_ID)
+        updates = []
+        for number, row in enumerate(values[1:], start=2):
+            discord_id = (row[id_col] if id_col < len(row) else "").strip().lstrip("'")
+            if not discord_id or discord_id not in contracts:
+                continue
+            if discord_ids is not None and discord_id not in discord_ids:
+                continue
+            contract = contracts[discord_id]
+            for header, source in _MIRROR_COLUMNS:
+                col = headers.index(header)
+                new = str(contract.get(source, ""))
+                old = row[col] if col < len(row) else ""
+                if old != new:
+                    updates.append({"range": gspread.utils.rowcol_to_a1(number, col + 1), "values": [[new]]})
+        if updates:
+            sheet.batch_update(updates, value_input_option="RAW")
+        return len(updates)
 # Discord との結び付け（決済後の参加・ロール・プラン変更）
 # ---------------------------------------------------------------------------
 
@@ -493,11 +576,11 @@ def checkout_join_info(session_id: str) -> dict:
     }
 
 
-def link_discord(subscription_id: str, discord_id: str):
+def link_discord(subscription_id: str, discord_id: str, mirror: bool = True):
     """契約に DiscordID を結び付ける（以後、プラン変更・解約に合わせてロールを自動で付け外しする）。"""
     with _lock:
         _stripe().Subscription.modify(subscription_id, metadata={"discord_id": str(discord_id)})
-        _record_subscription({"id": subscription_id})
+        _record_subscription({"id": subscription_id}, mirror=mirror)
 
 
 def _period_end(subscription):
@@ -858,9 +941,10 @@ def sync_all_subscriptions() -> int:
     count = 0
     with _lock:
         for subscription in _stripe().Subscription.list(status="all", limit=100).auto_paging_iter():
-            _record_subscription(subscription)
+            _record_subscription(subscription, mirror=False)
             count += 1
             time.sleep(1.1)  # シートの書き込み回数の上限（1分あたり60回）に当たらないように
+        mirror_to_input_sheet()  # 入力シートへは最後にまとめて1回で書き写す
     return count
 
 
