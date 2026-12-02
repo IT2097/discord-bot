@@ -385,6 +385,7 @@ def handle_webhook(payload: bytes, signature: str) -> tuple[str, int]:
                 _record_subscription(obj)
             elif kind == "checkout.session.completed":
                 _record_checkout(obj)
+                _send_welcome_mail(obj)
             elif kind == "invoice.paid":
                 _record_invoice(obj)
     except Exception as error:  # noqa: BLE001 - 500 を返すと Stripe が時間をおいて送り直してくれる
@@ -393,6 +394,16 @@ def handle_webhook(payload: bytes, signature: str) -> tuple[str, int]:
         traceback.print_exception(type(error), error, error.__traceback__)
         return "error", 500
     return "ok", 200
+
+
+def _send_welcome_mail(session):
+    """お礼メール（welcome_mail.py）。送れなくても記録の処理は失敗にしない。"""
+    try:
+        import welcome_mail
+
+        welcome_mail.send_for_checkout(session, OTHER_SERVICE_AMOUNTS)
+    except Exception as error:  # noqa: BLE001
+        print(f"お礼メールの送信でエラー：{error}")
 
 
 def _is_other_service(subscription) -> bool:
