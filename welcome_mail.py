@@ -1,0 +1,158 @@
+"""
+Stripe で決済が完了したお客さんに、お礼と「ご契約内容のご確認」のメールを自動で送る。
+
+・リジェコミュニティ（月2,200／3,300／4,400円）なら差出人「リジェコミュニティ」、Discordサーバーの参加URLを載せる
+・DFS Collective（月2,999円など OTHER_SERVICE_AMOUNTS の金額）なら差出人「DFS Collective」
+・どちらかは決済金額で見分ける
+・送信は Resend（https://resend.com）の API を使う。RESEND_API_KEY が無ければ何もしない
+
+【必要な環境変数】
+RESEND_API_KEY        … Resend の APIキー（re_...）
+（任意）MAIL_FROM_ADDRESS … 差出人のアドレス（標準：info@resense-inc.com。Resend で認証したドメインのもの）
+（任意）MAIL_REPLY_TO     … 返信先（標準：差出人と同じ）
+REJE_DISCORD_INVITE_URL … リジェのDiscordサーバーの招待URL（期限なし）。空ならメールに載せない
+（任意）DFS_MAIL_URL      … DFSのメールに載せる案内URL（公式LINEなど）。空なら載せない
+"""
+
+from __future__ import annotations
+
+import html
+import os
+
+import requests
+
+RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
+FROM_ADDRESS = os.getenv("MAIL_FROM_ADDRESS", "info@resense-inc.com").strip()
+REPLY_TO = os.getenv("MAIL_REPLY_TO", "").strip() or FROM_ADDRESS
+REJE_INVITE_URL = os.getenv("REJE_DISCORD_INVITE_URL", "").strip()
+DFS_URL = os.getenv("DFS_MAIL_URL", "").strip()
+COMPANY = "株式会社RE.sense"
+CONTACT = "info@resense-inc.com"
+
+_PLAN_NAMES = {2200: "スタンダードプラン（月額2,200円・税込）", 3300: "アフィリエイトプラン（月額3,300円・税込）",
+               4400: "プレミアムプラン（月額4,400円・税込）"}
+
+
+def is_configured() -> bool:
+    return bool(RESEND_API_KEY)
+
+
+def _yen(amount: int) -> str:
+    return f"{amount:,}円"
+
+
+def _reje_mail(name: str, amount: int) -> tuple[str, str, list[str]]:
+    plan = _PLAN_NAMES.get(amount, f"月額{_yen(amount)}（税込）")
+    lines = [
+        f"{name} 様" if name else "お客様",
+        "",
+        "このたびは「リジェコミュニティ」にご入会いただき、誠にありがとうございます。",
+        "お申し込みとお支払いを確認いたしました。",
+        "",
+        "■ ご契約内容",
+        f"　プラン：{plan}",
+        "　お支払い：毎月の自動更新（クレジットカード）",
+        "",
+        "ご契約内容に誤りがないか、ご確認をお願いいたします。",
+    ]
+    if REJE_INVITE_URL:
+        lines += [
+            "",
+            "■ コミュニティへのご参加",
+            "下のURLから、リジェコミュニティのDiscordサーバーにご参加ください。",
+            REJE_INVITE_URL,
+        ]
+    return "【リジェコミュニティ】ご入会ありがとうございます（ご契約内容のご確認）", "リジェコミュニティ", lines
+
+
+def _dfs_mail(name: str, amount: int) -> tuple[str, str, list[str]]:
+    lines = [
+        f"{name} 様" if name else "お客様",
+        "",
+        "このたびは「DFS Collective」にご入会いただき、誠にありがとうございます。",
+        "お申し込みとお支払いを確認いたしました。",
+        "",
+        "■ ご契約内容",
+        f"　プラン：DFS Collective 月額会員プラン（月額{_yen(amount)}・税込）",
+        "　お支払い：毎月の自動更新（クレジットカード）",
+        "",
+        "ご契約内容に誤りがないか、ご確認をお願いいたします。",
+    ]
+    if DFS_URL:
+        lines += ["", "■ ご案内", DFS_URL]
+    return "【DFS Collective】ご入会ありがとうございます（ご契約内容のご確認）", "DFS Collective", lines
+
+
+def _footer() -> list[str]:
+    return [
+        "",
+        "解約はいつでも可能です。次回更新日の前日までにお手続きください。",
+        "ご不明な点は、このメールへの返信でお問い合わせください。",
+        "",
+        "――――――――――――――",
+        f"運営：{COMPANY}",
+        f"お問い合わせ：{CONTACT}",
+        "https://resense-inc.com/",
+        "※このメールは自動でお送りしています。お心当たりのない場合はお手数ですがご連絡ください。",
+    ]
+
+
+def _to_html(lines: list[str]) -> str:
+    out = []
+    for line in lines:
+        text = html.escape(line)
+        if line.startswith("https://"):
+            text = f'<a href="{text}">{text}</a>'
+        elif line.startswith("■"):
+            text = f"<b>{text}</b>"
+        out.append(text)
+    return ('<div style="font-family:sans-serif;font-size:15px;line-height:1.8;color:#222">'
+            + "<br>".join(out) + "</div>")
+
+
+def build(session, other_service_amounts: set[int]):
+    """Checkout の内容からメールを作る。送らないものは None。"""
+    get = session.get if hasattr(session, "get") else (lambda k, d=None: getattr(session, k, d))
+    if get("status") not in (None, "complete"):
+        return None
+    details = get("customer_details") or {}
+    email = (details.get("email") if hasattr(details, "get") else None) or get("customer_email")
+    if not email:
+        return None
+    name = ((details.get("name") if hasattr(details, "get") else "") or "").strip()
+    amount = int(get("amount_total") or 0)
+    maker = _dfs_mail if amount in other_service_amounts else _reje_mail
+    subject, sender, lines = maker(name, amount)
+    lines += _footer()
+    return {
+        "from": f"{sender} <{FROM_ADDRESS}>",
+        "to": [email],
+        "reply_to": REPLY_TO,
+        "subject": subject,
+        "text": "\n".join(lines),
+        "html": _to_html(lines),
+    }
+
+
+def send_for_checkout(session, other_service_amounts: set[int]) -> None:
+    """決済完了（checkout.session.completed）でお礼メールを送る。同じ申し込みには1回だけ。"""
+    if not is_configured():
+        return
+    mail = build(session, other_service_amounts)
+    if mail is None:
+        return
+    session_id = session.get("id") if hasattr(session, "get") else getattr(session, "id", "")
+    res = requests.post(
+        "https://api.resend.com/emails",
+        json=mail,
+        headers={
+            "Authorization": f"Bearer {RESEND_API_KEY}",
+            # Stripe が同じ知らせを送り直しても、同じメールが2通届かないようにする
+            "Idempotency-Key": f"welcome-{session_id}",
+        },
+        timeout=15,
+    )
+    if res.status_code >= 300:
+        print(f"お礼メールを送れませんでした（{res.status_code}）：{res.text[:300]}")
+    else:
+        print(f"お礼メールを送りました：{mail['subject']}")
