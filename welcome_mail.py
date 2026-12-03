@@ -25,7 +25,7 @@ RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
 FROM_ADDRESS = os.getenv("MAIL_FROM_ADDRESS", "info@resense-inc.com").strip()
 REPLY_TO = os.getenv("MAIL_REPLY_TO", "").strip() or FROM_ADDRESS
 REJE_INVITE_URL = os.getenv("REJE_DISCORD_INVITE_URL", "").strip()
-DFS_URL = os.getenv("DFS_MAIL_URL", "").strip()
+DFS_URL = os.getenv("DFS_MAIL_URL", "https://lin.ee/YRXZIfp").strip()  # DFS会員専用の公式LINE
 COMPANY = "株式会社RE.sense"
 CONTACT = "info@resense-inc.com"
 
@@ -66,20 +66,51 @@ def _reje_mail(name: str, amount: int) -> tuple[str, str, list[str]]:
 
 
 def _dfs_mail(name: str, amount: int) -> tuple[str, str, list[str]]:
+    """DFS Collective のお礼メール（先方の文面 2026-12-03）。フッターも DFS 専用なので、これだけで完結する。"""
     lines = [
         f"{name} 様" if name else "お客様",
         "",
         "このたびは「DFS Collective」にご入会いただき、誠にありがとうございます。",
-        "お申し込みとお支払いを確認いたしました。",
+        "",
+        "お申し込みおよびお支払いが正常に完了いたしました。",
+        "",
+        "■ ご入会後のお手続き【重要】",
+        "",
+        "会員確認および今後のご案内のため、以下のお手続きをお願いいたします。",
+        "",
+        "① DFS Collective会員専用公式LINEを友だち追加",
+        "",
+        DFS_URL,
+        "",
+        "② トーク画面より、お申し込み時のお名前（フルネーム）を送信",
+        "",
+        "※必ずお申し込み時と同じお名前を送信してください。",
         "",
         "■ ご契約内容",
-        f"　プラン：DFS Collective 月額会員プラン（月額{_yen(amount)}・税込）",
-        "　お支払い：毎月の自動更新（クレジットカード）",
+        "",
+        "・プラン：DFS Collective 月額会員プラン",
+        f"・月額料金：{_yen(amount)}（税込）",
+        "・お支払い方法：クレジットカード",
+        "・契約形態：毎月の自動更新",
         "",
         "ご契約内容に誤りがないか、ご確認をお願いいたします。",
+        "",
+        "解約はいつでも可能です。次回更新日の前日までにお手続きください。",
+        "",
+        "DFS Collectiveを通じて、新たな知識や学び、可能性を広げていただければ幸いです。",
+        "",
+        "今後ともDFS Collectiveをよろしくお願いいたします。",
+        "",
+        "――――――――――――――",
+        "DFS Collective",
+        f"運営：{COMPANY}",
+        f"お問い合わせ：{CONTACT}",
+        "https://resense-inc.com/",
+        "――――――――――――――",
+        "",
+        "※本メールは決済完了後に自動送信しております。",
+        "※お心当たりのない場合は、お手数ですがお問い合わせください。",
     ]
-    if DFS_URL:
-        lines += ["", "■ ご案内", DFS_URL]
     return "【DFS Collective】ご入会ありがとうございます（ご契約内容のご確認）", "DFS Collective", lines
 
 
@@ -123,7 +154,8 @@ def build(session, other_service_amounts: set[int]):
     amount = int(get("amount_total") or 0)
     maker = _dfs_mail if amount in other_service_amounts else _reje_mail
     subject, sender, lines = maker(name, amount)
-    lines += _footer()
+    if maker is _reje_mail:
+        lines += _footer()
     return {
         "from": f"{sender} <{FROM_ADDRESS}>",
         "to": [email],
