@@ -11,6 +11,8 @@
    ・customer.subscription.*   → 「契約者一覧」：誰がどのプランか
    ・checkout.session.completed → 「紹介記録」：誰の紹介で入ったか
    ・invoice.paid              → 「紹介報酬」：紹介された人が払った月ごとに1行（付与は翌月末）
+                                  ／「売上明細」：リジェの支払いごとに1行（sales.py）
+   ・charge.refunded           → 「売上明細」の返金額（sales.py）
 4. 定期処理で、付与日（支払った月の翌月末）が来た報酬を、紹介者の Stripe の残高に
    クレジットとして入れる（＝次回の会費から自動で差し引かれる）。
    ただし、クレジットは「次回の会費1回分」までにする。会費を超える分は「振込集計」シートに
@@ -31,6 +33,15 @@ STRIPE_WEBHOOK_SECRET  … Webhook の署名シークレット（whsec_...）
 （任意）STRIPE_PRICE_GENERAL / STRIPE_PRICE_AFFILIATE / STRIPE_PRICE_CREATOR … プランの価格ID。
         未設定なら金額（2,200円／3,300円／4,400円）で見分ける
 （任意）REFERRAL_LINK_BASE … 紹介リンクの元のURL（標準：https://resense-inc.com/reje/）
+（任意）TRIAL_PLANS … 1週間無料のお試しを付けてよいプランの金額（標準：3300,4400）。
+        それ以外のプラン（2,200円など）がお試し中で始まったら、お試しを外してすぐ課金する
+（任意）TRIAL_ONCE_PER_PERSON … 1（標準）なら、前にリジェの契約があった人（同じメールアドレス）の
+        お試しを外してすぐ課金する（お試しは初回のみ）。0 なら確かめない
+
+【1週間無料のお試し（料金表の設定は Stripe 側）】
+・お試し中（trialing）の契約も「続いている契約」として扱い、Discordへの参加・ロールの付与ができる
+・お試し中の 0円 の請求書では紹介報酬も売上も記録しない（お試しが終わって実際に払ったときに記録する）
+・お試し中にサーバーから抜けると「期間の終わりで解約」になるので、料金はかからない
 """
 
 from __future__ import annotations
@@ -81,6 +92,11 @@ _PLAN_BY_AMOUNT = {1100: PLAN_LEGACY, 2200: PLAN_GENERAL, 3300: PLAN_AFFILIATE, 
 OTHER_SERVICE_AMOUNTS = {
     int(a) for a in os.getenv("OTHER_SERVICE_AMOUNTS", "2999").replace(" ", "").split(",") if a.isdigit()
 }
+# 1週間無料のお試しを付けてよいプラン（金額で指定）。それ以外のプランのお試しは外す
+TRIAL_PLAN_AMOUNTS = {
+    int(a) for a in os.getenv("TRIAL_PLANS", "3300,4400").replace(" ", "").split(",") if a.isdigit()
+}
+TRIAL_ONCE_PER_PERSON = os.getenv("TRIAL_ONCE_PER_PERSON", "1").strip() not in ("0", "false", "no", "")
 REFERRER_PLANS = (PLAN_CREATOR, PLAN_AFFILIATE)  # 紹介特典を受け取れるプラン（先にあるほど優先）
 _NOT_REFERRER_PLAN = "紹介者が紹介特典の対象プラン（アフィリエイト・プレミアム）ではありません"
 
@@ -115,7 +131,7 @@ _HEADERS = {
     SHEET_TRANSFERS: ["付与月", "紹介コード", "紹介者", "DiscordID", "振込額", "状態", "振込日", "メモ"],
     SHEET_SUBSCRIBERS: [
         "Stripe顧客ID", "名前", "メールアドレス", "プラン", "状態", "開始日", "解約日",
-        "紹介コード", "StripeサブスクリプションID", "更新日時", "DiscordID",
+        "紹介コード", "StripeサブスクリプションID", "更新日時", "DiscordID", "お試し終了日",
     ],
 }
 
@@ -382,12 +398,21 @@ def handle_webhook(payload: bytes, signature: str) -> tuple[str, int]:
     try:
         with _lock:
             if kind.startswith("customer.subscription."):
+                if kind == "customer.subscription.created":
+                    enforce_trial_rules(obj)
                 _record_subscription(obj)
             elif kind == "checkout.session.completed":
                 _record_checkout(obj)
                 _send_welcome_mail(obj)
             elif kind == "invoice.paid":
                 _record_invoice(obj)
+                import sales
+
+                sales.record_invoice(obj)
+            elif kind == "charge.refunded":
+                import sales
+
+                sales.record_refund(obj)
     except Exception as error:  # noqa: BLE001 - 500 を返すと Stripe が時間をおいて送り直してくれる
         import traceback
 
@@ -397,13 +422,81 @@ def handle_webhook(payload: bytes, signature: str) -> tuple[str, int]:
 
 
 def _send_welcome_mail(session):
-    """お礼メール（welcome_mail.py）。送れなくても記録の処理は失敗にしない。"""
+    """
+    お礼メール（welcome_mail.py）。送れなくても記録の処理は失敗にしない。
+    お試し中の申し込みは決済金額が 0円 なので、プランの月額とお試しの終わりの日を契約から取って渡す。
+    """
     try:
         import welcome_mail
 
-        welcome_mail.send_for_checkout(session, OTHER_SERVICE_AMOUNTS)
+        amount, trial_end = None, None
+        subscription_id = _get(session, "subscription", default="")
+        if subscription_id:
+            # 先にお試しの決まり（2,200円は対象外・初回のみ）を当ててから、メールの文面を決める
+            subscription = enforce_trial_rules({"id": subscription_id})
+            amount = _plan_amount(subscription) or None
+            if _get(subscription, "status") == "trialing":
+                trial_end = _get(subscription, "trial_end")
+        welcome_mail.send_for_checkout(session, OTHER_SERVICE_AMOUNTS, amount=amount, trial_end=trial_end)
     except Exception as error:  # noqa: BLE001
         print(f"お礼メールの送信でエラー：{error}")
+
+
+def _plan_amount(subscription) -> int:
+    """契約のプランの月額（チャンネルの追加料金は除く）。分からなければ 0。"""
+    for item in _get(subscription, "items", "data", default=[]) or []:
+        if _get(item, "price", "id", default="") in ADDON_PRICE_IDS:
+            continue
+        amount = _get(item, "price", "unit_amount", default=0) or 0
+        if amount:
+            return int(amount)
+    return 0
+
+
+def _had_previous_subscription(subscription) -> bool:
+    """同じ人（同じ顧客・同じメールアドレス）に、この契約より前のリジェの契約があるか。"""
+    customer = _customer(subscription["customer"])
+    customer_ids = {customer["id"]}
+    email = _get(customer, "email", default="")
+    if email:
+        customer_ids |= {c["id"] for c in _stripe().Customer.list(email=email, limit=20).auto_paging_iter()}
+    for customer_id in customer_ids:
+        for other in _stripe().Subscription.list(customer=customer_id, status="all", limit=50).auto_paging_iter():
+            if other["id"] == subscription["id"] or _is_other_service(other):
+                continue
+            if _get(other, "status") in ("incomplete", "incomplete_expired"):
+                continue  # 申し込みの途中でやめたものは数えない
+            return True
+    return False
+
+
+def enforce_trial_rules(subscription):
+    """
+    お試し中で始まった契約が、お試しの対象か確かめる。対象外ならお試しを外して、すぐ課金する。
+    ・お試しを付けてよいのは TRIAL_PLAN_AMOUNTS のプランだけ（2,200円のスタンダードは対象外）
+    ・TRIAL_ONCE_PER_PERSON なら、前にリジェの契約があった人は対象外（お試しは初回のみ）
+    何度呼んでも同じ結果になる。最新の契約を返す。
+    """
+    subscription = _stripe().Subscription.retrieve(subscription["id"])
+    if _get(subscription, "status") != "trialing" or _is_other_service(subscription):
+        return subscription
+    if _get(subscription, "metadata", "trial_checked", default=""):
+        return subscription  # 確かめ済み
+    reason = ""
+    amount = _plan_amount(subscription)
+    if amount not in TRIAL_PLAN_AMOUNTS:
+        reason = f"お試し対象外のプラン（月{amount:,}円）"
+    elif TRIAL_ONCE_PER_PERSON and _had_previous_subscription(subscription):
+        reason = "前にリジェの契約がある（お試しは初回のみ）"
+    if reason:
+        print(f"お試しを外してすぐ課金します（{subscription['id']}）：{reason}")
+        return _stripe().Subscription.modify(
+            subscription["id"],
+            trial_end="now",
+            proration_behavior="none",
+            metadata={"trial_checked": "1", "trial_removed": reason},
+        )
+    return _stripe().Subscription.modify(subscription["id"], metadata={"trial_checked": "1"})
 
 
 def _is_other_service(subscription) -> bool:
@@ -447,6 +540,12 @@ def _record_subscription(subscription, mirror: bool = True):
         "StripeサブスクリプションID": subscription["id"],
         "更新日時": _now_text(),
         "DiscordID": _get(subscription, "metadata", "discord_id", default=""),
+        # お試しを外した契約は trial_end が「外した時刻」になるので載せない
+        "お試し終了日": (
+            _date_text(_get(subscription, "trial_end"))
+            if _get(subscription, "trial_end") and not _get(subscription, "metadata", "trial_removed", default="")
+            else ""
+        ),
     }
     existing = next((r for r in _rows(SHEET_SUBSCRIBERS) if r["StripeサブスクリプションID"] == subscription["id"]), None)
     if existing is not None:
@@ -814,11 +913,9 @@ def _monthly_fee(subscription) -> int:
     return 4400
 
 
-def _invoice_refunded(invoice_id: str) -> bool:
-    """請求書の支払いが返金・取り消しされたか（紹介制度規約 第4条：返金された決済の特典は発生しない）。"""
-    invoice = _stripe().Invoice.retrieve(invoice_id)
-    if _get(invoice, "status") in ("void", "uncollectible"):
-        return True
+def _invoice_charges(invoice_id: str, invoice=None) -> list:
+    """請求書の支払い（Charge）の一覧。"""
+    invoice = invoice or _stripe().Invoice.retrieve(invoice_id)
     charge_ids = []
     if _get(invoice, "charge"):  # 古いAPIのバージョン
         charge_ids.append(invoice["charge"])
@@ -835,8 +932,20 @@ def _invoice_refunded(invoice_id: str) -> bool:
                         charge_ids.append(latest)
         except Exception as error:  # noqa: BLE001 - 確かめられないときは返金なしとして続ける
             print(f"請求書 {invoice_id} の支払いを確認できませんでした：{error}")
-    for charge_id in charge_ids:
-        charge = _stripe().Charge.retrieve(charge_id)
+    return [_stripe().Charge.retrieve(charge_id) for charge_id in charge_ids]
+
+
+def invoice_refunded_amount(invoice_id: str) -> int:
+    """請求書の支払いのうち、返金された金額（円）。"""
+    return sum(int(_get(c, "amount_refunded", default=0) or 0) for c in _invoice_charges(invoice_id))
+
+
+def _invoice_refunded(invoice_id: str) -> bool:
+    """請求書の支払いが返金・取り消しされたか（紹介制度規約 第4条：返金された決済の特典は発生しない）。"""
+    invoice = _stripe().Invoice.retrieve(invoice_id)
+    if _get(invoice, "status") in ("void", "uncollectible"):
+        return True
+    for charge in _invoice_charges(invoice_id, invoice):
         if _get(charge, "refunded") or (_get(charge, "amount_refunded", default=0) or 0) > 0:
             return True
     return False
