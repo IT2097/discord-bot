@@ -16,6 +16,7 @@ import match_records
 import forum_request
 import channel_billing
 import referral
+import sales
 import referral_views
 import inquiry
 import member_archive
@@ -1545,6 +1546,10 @@ async def grant_referral_rewards():
             f"紹介特典：付与{result['granted']}件（{result['amount']}円、うち振込{result['transfer']}円）"
             f"／対象外{result['excluded']}件／エラー{len(result['errors'])}件"
         )
+    try:  # 「月別売上」も一緒に計算し直す（振込の紹介報酬・解約などを反映）
+        await asyncio.to_thread(sales.rebuild_monthly)
+    except Exception as error:  # noqa: BLE001
+        print(f"月別売上の更新でエラー：{error}")
 
 
 @bot.command(name="紹介パネル設置")
@@ -1905,6 +1910,57 @@ async def sync_subscribers(ctx: commands.Context):
         await ctx.send(f"⚠️ エラーが発生しました：{error}")
         return
     await ctx.send(f"✅ {count} 件の契約を「{referral.SHEET_SUBSCRIBERS}」シートに反映しました。")
+
+
+@bot.command(name="売上同期")
+@is_admin()
+async def sync_sales(ctx: commands.Context, since: str = ""):
+    """
+    Stripe の支払い済みの請求書を「売上明細」に取り込み、「月別売上」を作り直す管理者向けコマンド。
+    使い方：!売上同期（すべて）／!売上同期 2026-01（その月から）
+    ふだんは支払いのたびに自動で記録されるので、最初の1回と、記録が漏れたときに使う。
+    """
+    if not referral.is_configured():
+        await ctx.send("RailwayのVariablesに STRIPE_API_KEY が設定されていません。")
+        return
+    start = None
+    if since:
+        try:
+            start = datetime.strptime(since.strip(), "%Y-%m").replace(tzinfo=referral.JST)
+        except ValueError:
+            await ctx.send("月は `2026-01` の形で指定してください（例：`!売上同期 2026-01`）。")
+            return
+    await ctx.send("Stripeの請求書を読み込んでいます…（新しく記録する1件あたり1秒ほどかかります）")
+    try:
+        result = await asyncio.to_thread(sales.sync_invoices, start)
+    except Exception as error:  # noqa: BLE001
+        await ctx.send(f"⚠️ エラーが発生しました：{error}")
+        return
+    await ctx.send(
+        f"✅ 請求書 {result['checked']} 件を確認し、{result['added']} 件を「{sales.SHEET_SALES}」に記録しました"
+        f"（返金額の更新 {result['refunds']} 件）。「{sales.SHEET_MONTHLY}」も作り直しました。"
+    )
+
+
+@bot.command(name="売上集計")
+@is_admin()
+async def show_sales(ctx: commands.Context, month: str = ""):
+    """
+    「月別売上」を作り直して、今月と先月（または指定した月）の売上を表示する管理者向けコマンド。
+    使い方：!売上集計／!売上集計 2026-11
+    """
+    try:
+        months = await asyncio.to_thread(sales.rebuild_monthly)
+    except Exception as error:  # noqa: BLE001
+        await ctx.send(f"⚠️ エラーが発生しました：{error}")
+        return
+    if month:
+        targets = [months.get(month.strip()) or sales._blank_month(month.strip())]
+    else:
+        targets = sales.this_and_last_month(months)
+    text = "💴 **リジェの売上**\n" + "\n\n".join(sales.describe_month(m) for m in targets)
+    text += f"\n\n（くわしくはスプレッドシートの「{sales.SHEET_MONTHLY}」「{sales.SHEET_SALES}」。Stripeの手数料は含みません）"
+    await ctx.send(text[:1900])
 
 
 @bot.command(name="チャンネル数")

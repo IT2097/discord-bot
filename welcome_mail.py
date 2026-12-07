@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import html
 import os
+from datetime import datetime, timedelta, timezone
 
 import requests
 
@@ -41,20 +42,48 @@ def _yen(amount: int) -> str:
     return f"{amount:,}円"
 
 
-def _reje_mail(name: str, amount: int) -> tuple[str, str, list[str]]:
+def _date_jp(ts: int) -> str:
+    day = datetime.fromtimestamp(int(ts), timezone(timedelta(hours=9)))
+    return f"{day.year}年{day.month}月{day.day}日"
+
+
+def _reje_mail(name: str, amount: int, trial_end: int | None = None) -> tuple[str, str, list[str]]:
     plan = _PLAN_NAMES.get(amount, f"月額{_yen(amount)}（税込）")
-    lines = [
-        f"{name} 様" if name else "お客様",
-        "",
-        "このたびは「リジェコミュニティ」にご入会いただき、誠にありがとうございます。",
-        "お申し込みとお支払いを確認いたしました。",
-        "",
-        "■ ご契約内容",
-        f"　プラン：{plan}",
-        "　お支払い：毎月の自動更新（クレジットカード）",
-        "",
-        "ご契約内容に誤りがないか、ご確認をお願いいたします。",
-    ]
+    if trial_end:
+        # 1週間無料のお試しで始まった申し込み（カードは登録済み・まだ引き落としていない）
+        end = _date_jp(trial_end)
+        lines = [
+            f"{name} 様" if name else "お客様",
+            "",
+            "このたびは「リジェコミュニティ」にお申し込みいただき、誠にありがとうございます。",
+            "お申し込みとクレジットカードのご登録を確認いたしました。",
+            "",
+            "■ 無料お試し期間",
+            f"　{end}まで無料でご利用いただけます。",
+            f"　{end}に、ご登録のクレジットカードから初回の月額料金を自動でお引き落としします。",
+            "　お試し期間中にご解約いただいた場合、料金はかかりません。",
+            "",
+            "■ ご契約内容",
+            f"　プラン：{plan}",
+            "　お支払い：お試し期間の終了後、毎月の自動更新（クレジットカード）",
+            "",
+            "ご契約内容に誤りがないか、ご確認をお願いいたします。",
+        ]
+        subject = "【リジェコミュニティ】お申し込みありがとうございます（無料お試し期間のご案内）"
+    else:
+        lines = [
+            f"{name} 様" if name else "お客様",
+            "",
+            "このたびは「リジェコミュニティ」にご入会いただき、誠にありがとうございます。",
+            "お申し込みとお支払いを確認いたしました。",
+            "",
+            "■ ご契約内容",
+            f"　プラン：{plan}",
+            "　お支払い：毎月の自動更新（クレジットカード）",
+            "",
+            "ご契約内容に誤りがないか、ご確認をお願いいたします。",
+        ]
+        subject = "【リジェコミュニティ】ご入会ありがとうございます（ご契約内容のご確認）"
     if REJE_INVITE_URL:
         lines += [
             "",
@@ -62,7 +91,7 @@ def _reje_mail(name: str, amount: int) -> tuple[str, str, list[str]]:
             "下のURLから、リジェコミュニティのDiscordサーバーにご参加ください。",
             REJE_INVITE_URL,
         ]
-    return "【リジェコミュニティ】ご入会ありがとうございます（ご契約内容のご確認）", "リジェコミュニティ", lines
+    return subject, "リジェコミュニティ", lines
 
 
 def _dfs_mail(name: str, amount: int) -> tuple[str, str, list[str]]:
@@ -114,10 +143,12 @@ def _dfs_mail(name: str, amount: int) -> tuple[str, str, list[str]]:
     return "【DFS Collective】ご入会ありがとうございます（ご契約内容のご確認）", "DFS Collective", lines
 
 
-def _footer() -> list[str]:
+def _footer(trial: bool = False) -> list[str]:
     return [
         "",
-        "解約はいつでも可能です。次回更新日の前日までにお手続きください。",
+        "解約はいつでも可能です。"
+        + ("料金がかからないようにするには、お試し期間の終了日の前日までにお手続きください。" if trial
+           else "次回更新日の前日までにお手続きください。"),
         "ご不明な点は、このメールへの返信でお問い合わせください。",
         "",
         "――――――――――――――",
@@ -141,8 +172,12 @@ def _to_html(lines: list[str]) -> str:
             + "<br>".join(out) + "</div>")
 
 
-def build(session, other_service_amounts: set[int]):
-    """Checkout の内容からメールを作る。送らないものは None。"""
+def build(session, other_service_amounts: set[int], amount: int | None = None, trial_end: int | None = None):
+    """
+    Checkout の内容からメールを作る。送らないものは None。
+    amount … プランの月額（お試し中は決済金額が 0円 なので、契約から取った月額を渡す。None なら決済金額）
+    trial_end … 無料お試しの終わり（UNIXtime）。お試しでなければ None
+    """
     get = session.get if hasattr(session, "get") else (lambda k, d=None: getattr(session, k, d))
     if get("status") not in (None, "complete"):
         return None
@@ -151,11 +186,13 @@ def build(session, other_service_amounts: set[int]):
     if not email:
         return None
     name = ((details.get("name") if hasattr(details, "get") else "") or "").strip()
-    amount = int(get("amount_total") or 0)
-    maker = _dfs_mail if amount in other_service_amounts else _reje_mail
-    subject, sender, lines = maker(name, amount)
-    if maker is _reje_mail:
-        lines += _footer()
+    amount = int(amount or get("amount_total") or 0)
+    if amount in other_service_amounts:
+        subject, sender, lines = _dfs_mail(name, amount)
+    else:
+        subject, sender, lines = _reje_mail(name, amount, trial_end)
+    if sender == "リジェコミュニティ":
+        lines += _footer(trial=bool(trial_end))
     return {
         "from": f"{sender} <{FROM_ADDRESS}>",
         "to": [email],
@@ -166,11 +203,12 @@ def build(session, other_service_amounts: set[int]):
     }
 
 
-def send_for_checkout(session, other_service_amounts: set[int]) -> None:
+def send_for_checkout(session, other_service_amounts: set[int], amount: int | None = None,
+                      trial_end: int | None = None) -> None:
     """決済完了（checkout.session.completed）でお礼メールを送る。同じ申し込みには1回だけ。"""
     if not is_configured():
         return
-    mail = build(session, other_service_amounts)
+    mail = build(session, other_service_amounts, amount=amount, trial_end=trial_end)
     if mail is None:
         return
     session_id = session.get("id") if hasattr(session, "get") else getattr(session, "id", "")
