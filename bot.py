@@ -1664,6 +1664,213 @@ async def _forget_owned_channel(guild: discord.Guild, channel_id: int):
         )
 
 
+# ---------------------------------------------------------------------------
+# プレミアムプランでなくなったら、持っているチャンネル・枠を停止 → 猶予後に削除（仕組みは channel_billing.py）
+# ---------------------------------------------------------------------------
+
+_premium_channel_lock = asyncio.Lock()
+
+
+async def _fetch_owned(guild: discord.Guild, channel_id: str):
+    """記録のチャンネル・枠を探す（見つからなければ None）。"""
+    channel = guild.get_channel_or_thread(int(channel_id))
+    if channel is not None:
+        return channel
+    try:
+        return await guild.fetch_channel(int(channel_id))
+    except discord.HTTPException:
+        return None
+
+
+def _is_admin_role(role: discord.Role) -> bool:
+    return forum_request._norm(role.name) == forum_request._norm(forum_request.ADMIN_ROLE_NAME)
+
+
+async def _suspend_owned(guild: discord.Guild, row: dict, reason: str) -> str:
+    """1つ停止する。戻り値はお知らせ用の文。"""
+    channel = await _fetch_owned(guild, row["チャンネルID"])
+    if channel is None:
+        await asyncio.to_thread(channel_billing.mark_suspended, row["チャンネルID"], None)
+        return f"・「{row['名前']}」（見つからないため記録だけ停止）"
+    saved = None
+    if isinstance(channel, discord.Thread):
+        await channel.edit(locked=True, archived=True, reason=reason)
+    else:
+        # 発信チャンネル：管理者とbot以外から見えなくする。元に戻すため、今の「見る」の設定を覚えておく
+        overwrites = dict(channel.overwrites)
+        overwrites.setdefault(guild.default_role, discord.PermissionOverwrite())
+        saved = {}
+        for target, overwrite in overwrites.items():
+            if target == guild.me or (isinstance(target, discord.Role) and _is_admin_role(target)):
+                continue
+            saved[str(target.id)] = {"t": "r" if isinstance(target, discord.Role) else "m", "v": overwrite.view_channel}
+            overwrite.update(view_channel=False)
+        await channel.edit(overwrites=overwrites, reason=reason)
+    await asyncio.to_thread(channel_billing.mark_suspended, row["チャンネルID"], saved)
+    return f"・{channel.mention}（{row['種類']}）"
+
+
+async def _restore_owned(guild: discord.Guild, row: dict, reason: str) -> str:
+    """停止中のものを1つ元に戻す。"""
+    channel = await _fetch_owned(guild, row["チャンネルID"])
+    if channel is None:
+        await asyncio.to_thread(channel_billing.mark_removed, row["チャンネルID"], f"{referral._now_text()} 見つからないため削除済み扱い")
+        return ""
+    if isinstance(channel, discord.Thread):
+        await channel.edit(archived=False, locked=False, reason=reason)
+    else:
+        overwrites = dict(channel.overwrites)
+        for target_id, item in channel_billing.saved_settings(row).items():
+            target = guild.get_role(int(target_id)) if item.get("t") == "r" else guild.get_member(int(target_id))
+            if target is None:
+                continue
+            overwrite = overwrites.get(target, discord.PermissionOverwrite())
+            overwrite.update(view_channel=item.get("v"))
+            overwrites[target] = overwrite
+        await channel.edit(overwrites=overwrites, reason=reason)
+    await asyncio.to_thread(channel_billing.mark_restored, row["チャンネルID"])
+    return f"・{channel.mention}（{row['種類']}）"
+
+
+async def sync_premium_channels(discord_id: str) -> str:
+    """
+    この人がプレミアムプランかどうかに合わせて、持っているチャンネル・枠を停止・再開する。
+    Stripeの契約が変わるたびに呼ばれる（何度呼んでも結果は同じ）。戻り値は管理者向けの結果の文。
+    """
+    guild_id = os.getenv("GUILD_ID")
+    guild = bot.get_guild(int(guild_id)) if guild_id else None
+    if guild is None or not referral.is_configured():
+        return "設定（GUILD_ID／STRIPE_API_KEY）が無いため、何もしませんでした。"
+    async with _premium_channel_lock:
+        active = await asyncio.to_thread(channel_billing.rows_of, discord_id, channel_billing.STATUS_ACTIVE)
+        suspended = await asyncio.to_thread(channel_billing.rows_of, discord_id, channel_billing.STATUS_SUSPENDED)
+        if not active and not suspended:
+            return "持っているチャンネル・枠はありません。"
+        try:
+            # Webhookのプラン名だけで決めず、続いている契約を確かめ直す（古い契約の通知で消さないため）
+            premium = await asyncio.to_thread(referral.has_alive_premium, discord_id)
+        except Exception as error:  # noqa: BLE001 - 確かめられないときは何もしない（誤って停止しないため）
+            print(f"プレミアムプランの確認に失敗したので、チャンネルの停止・再開をしませんでした（{discord_id}）：{error}")
+            return f"⚠️ Stripeの契約を確認できなかったため、何もしませんでした：{error}"
+
+        targets = suspended if premium else active
+        if not targets:
+            return "プレミアムプランの契約中です。停止中のものはありません。" if premium else "すでに停止中です。"
+        done, failed = [], []
+        for row in targets:
+            try:
+                if premium:
+                    text = await _restore_owned(guild, row, "プレミアムプランに戻ったため再開")
+                else:
+                    text = await _suspend_owned(guild, row, "プレミアムプランでなくなったため停止")
+                if text:
+                    done.append(text)
+            except Exception as error:  # noqa: BLE001 - 1つ失敗しても残りは続ける
+                failed.append(f"・「{row['名前']}」：{error}")
+        try:  # 停止中のものは追加料金の数に入れないので、数に合わせて直す
+            billing = channel_billing.describe(await asyncio.to_thread(channel_billing.sync, discord_id))
+        except Exception as error:  # noqa: BLE001
+            billing = f"⚠️ 追加料金の反映に失敗しました：{error}（`!追加料金同期 @会員` でやり直せます）"
+
+    if premium:
+        member_text = "プレミアムプランに戻ったため、停止していた次のチャンネル・枠を元に戻しました。\n" + "\n".join(done)
+        log_text = f"♻️ <@{discord_id}> さんがプレミアムプランに戻ったため、チャンネル・枠を再開しました。\n"
+    else:
+        member_text = (
+            "プレミアムプランではなくなったため、お持ちの次のチャンネル・枠を停止しました"
+            "（発信チャンネルは非表示、コミュニティ枠は書き込み不可）。\n" + "\n".join(done) + "\n\n"
+            f"**{channel_billing.removal_date_text()} までにプレミアムプランに戻すと、元どおりに戻ります。**\n"
+            "それを過ぎると、チャンネル・枠は投稿ごと削除され、元に戻せません。"
+        )
+        log_text = (
+            f"⏸️ <@{discord_id}> さんがプレミアムプランでなくなったため、チャンネル・枠を停止しました"
+            f"（{channel_billing.removal_date_text()} に削除予定）。\n"
+        )
+    log_text += "\n".join(done + failed) + f"\n{billing}"
+    if done:
+        member = guild.get_member(int(discord_id))
+        if member is not None:
+            try:
+                await member.send(member_text)
+            except discord.HTTPException:
+                pass
+    log = find_id_sync_log_channel(guild)
+    if log is not None:
+        await log.send(log_text[:2000], allowed_mentions=discord.AllowedMentions.none())
+    return log_text
+
+
+async def on_plan_changed(discord_id: str, plan: str, alive: bool):
+    """Stripeの契約が変わったとき：ロールの付け外しと、チャンネル・枠の停止・再開。"""
+    await sync_plan_roles(discord_id, plan, alive)
+    try:
+        await sync_premium_channels(discord_id)
+    except Exception as error:  # noqa: BLE001
+        print(f"チャンネル・枠の停止・再開でエラー（{discord_id}）：{error}")
+
+
+@tasks.loop(hours=1)
+async def remove_expired_channels():
+    """停止してから猶予（CHANNEL_GRACE_DAYS日）が過ぎたチャンネル・枠を削除する。"""
+    guild_id = os.getenv("GUILD_ID")
+    guild = bot.get_guild(int(guild_id)) if guild_id else None
+    if guild is None:
+        return
+    try:
+        due = await asyncio.to_thread(channel_billing.due_for_removal)
+    except Exception as error:  # noqa: BLE001 - 定期処理が止まらないようにログだけ残す
+        print(f"削除予定のチャンネル・枠の確認でエラー：{error}")
+        return
+    for owner_id in {row["持ち主DiscordID"] for row in due}:
+        try:  # 消す直前にもう一度確かめる（プレミアムに戻っていたら再開する）
+            premium = await asyncio.to_thread(referral.has_alive_premium, owner_id)
+        except Exception as error:  # noqa: BLE001 - 確かめられないときは消さず、次の回にやり直す
+            print(f"プレミアムプランの確認に失敗したので、削除を見送りました（{owner_id}）：{error}")
+            continue
+        if premium:
+            await sync_premium_channels(owner_id)
+            continue
+        removed = []
+        for row in (r for r in due if r["持ち主DiscordID"] == owner_id):
+            channel = await _fetch_owned(guild, row["チャンネルID"])
+            try:
+                await asyncio.to_thread(
+                    channel_billing.mark_removed, row["チャンネルID"],
+                    f"{referral._now_text()} に猶予が過ぎたため削除（プレミアムプランでなくなったため）",
+                )
+                if channel is not None:
+                    await channel.delete(reason="プレミアムプランでなくなり、猶予が過ぎたため削除")
+                removed.append(f"・「{row['名前']}」（{row['種類']}）")
+            except Exception as error:  # noqa: BLE001
+                print(f"チャンネル・枠の削除に失敗しました（{row['名前']}）：{error}")
+        if not removed:
+            continue
+        member = guild.get_member(int(owner_id))
+        if member is not None:
+            try:
+                await member.send(
+                    "プレミアムプランに戻されなかったため、停止していた次のチャンネル・枠を削除しました。\n" + "\n".join(removed)
+                )
+            except discord.HTTPException:
+                pass
+        log = find_id_sync_log_channel(guild)
+        if log is not None:
+            await log.send(
+                (f"🗑️ <@{owner_id}> さんの停止中のチャンネル・枠を、猶予が過ぎたため削除しました。\n" + "\n".join(removed))[:2000],
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+
+@bot.command(name="プラン確認チャンネル")
+@is_admin()
+async def check_premium_channels(ctx: commands.Context, member: discord.Member):
+    """
+    その会員のプランを確かめて、持っているチャンネル・枠を停止・再開し直す管理者向けコマンド。
+    使い方：!プラン確認チャンネル @会員
+    """
+    await ctx.send((await sync_premium_channels(str(member.id)))[:2000], allowed_mentions=discord.AllowedMentions.none())
+
+
 def _name_keys(text: str) -> set[str]:
     """
     名前を照らし合わせるための形にそろえる（全角半角・大文字小文字・空白・記号の違いを無視）。
@@ -3193,7 +3400,7 @@ async def on_ready():
     # Stripeの契約が変わったら（Webhook＝Flaskのスレッド）、botのループでロールを付け外しする
     referral.set_role_hook(
         lambda discord_id, plan, alive: asyncio.run_coroutine_threadsafe(
-            sync_plan_roles(discord_id, plan, alive), bot_loop
+            on_plan_changed(discord_id, plan, alive), bot_loop
         )
     )
     bot.add_view(profile_edit.ProfileEditPanel())
@@ -3215,6 +3422,8 @@ async def on_ready():
         check_match_requests.start()
     if referral.is_configured() and not grant_referral_rewards.is_running():
         grant_referral_rewards.start()
+    if referral.is_configured() and not remove_expired_channels.is_running():
+        remove_expired_channels.start()
 
     # 「マッチングルーム」チャンネルの使い方の案内に、一覧ボタンを付ける（すでに付いていれば何もしない）
     guild_id = os.getenv("GUILD_ID")
