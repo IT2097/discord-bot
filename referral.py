@@ -791,6 +791,11 @@ def alive_subscriptions_of(discord_id: str) -> list:
     return [s for s in subscriptions.values() if _get(s, "status") in _ALIVE_STATUSES]
 
 
+def has_alive_premium(discord_id: str) -> bool:
+    """この人に、続いているプレミアムプランの契約があるか（Stripeに問い合わせられないときは例外）。"""
+    return any(_plan_of_subscription(s) == PLAN_CREATOR for s in alive_subscriptions_of(discord_id))
+
+
 def unlinked_subscribers() -> list[dict]:
     """「契約者一覧」のうち、続いているのにDiscordと結び付いていない契約（!契約一括紐付け 用）。"""
     with _lock:
