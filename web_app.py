@@ -200,6 +200,22 @@ def create_app(bot, run_coro):
             }],
         )
 
+    @app.route("/reje/trial")
+    def reje_trial():
+        """
+        HPの「7日間無料で試す」ボタンの行き先。Stripe の決済画面（お試し版）を作って移動させる。
+        /reje/trial?plan=affiliate|premium&ref=紹介コード
+        """
+        base = (REDIRECT_URI or "").rsplit("/callback", 1)[0] or request.url_root
+        try:
+            url = referral.create_trial_checkout(request.args.get("plan", ""), request.args.get("ref", ""), base)
+        except referral.ReferralError as error:
+            return render_template("error.html", message=str(error))
+        except Exception as error:  # noqa: BLE001
+            print(f"[お試し申し込み] 決済画面を作れませんでした：{error}")
+            return render_template("error.html", message="お申し込みの画面を開けませんでした。少し待ってから、もう一度お試しください。")
+        return redirect(url, code=303)
+
     @app.route("/join/login")
     def join_login():
         session_id = request.args.get("session_id", "")

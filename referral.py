@@ -25,6 +25,9 @@
   プレミアムプランの会員のときだけ（スタンダードプランの会員の紹介は記録だけ残す）
 ・付与する時点で紹介者が退会していたら付与しない
 ・紹介者本人による入会は対象外
+・紹介者が無料お試し期間中（trialing）に、紹介された人が支払った分は対象外。
+  お試しが終わって（8日目以降）有料の会員になってからの支払い分から対象になる
+・紹介された人の無料お試し期間中は 0円 の請求なので、報酬は発生しない（8日目以降の支払いから発生）
 
 【必要な環境変数】
 STRIPE_API_KEY         … Stripe の秘密キー（制限付きキー推奨。顧客・サブスクリプション・請求書・Checkout の読み取り、
@@ -39,6 +42,8 @@ STRIPE_WEBHOOK_SECRET  … Webhook の署名シークレット（whsec_...）
         お試しを外してすぐ課金する（お試しは初回のみ）。0 なら確かめない
 
 【1週間無料のお試し（料金表の設定は Stripe 側）】
+・料金表は5つ：スタンダード／アフィリエイト／アフィリエイト（7日間無料）／プレミアム／プレミアム（7日間無料）。
+  無料付きの版も金額は同じなので、プランは金額で同じプランとして扱う（ロール・紹介特典の金額も同じ）
 ・お試し中（trialing）の契約も「続いている契約」として扱い、Discordへの参加・ロールの付与ができる
 ・お試し中の 0円 の請求書では紹介報酬も売上も記録しない（お試しが終わって実際に払ったときに記録する）
 ・お試し中にサーバーから抜けると「期間の終わりで解約」になるので、料金はかからない
@@ -99,6 +104,7 @@ TRIAL_PLAN_AMOUNTS = {
 TRIAL_ONCE_PER_PERSON = os.getenv("TRIAL_ONCE_PER_PERSON", "1").strip() not in ("0", "false", "no", "")
 REFERRER_PLANS = (PLAN_CREATOR, PLAN_AFFILIATE)  # 紹介特典を受け取れるプラン（先にあるほど優先）
 _NOT_REFERRER_PLAN = "紹介者が紹介特典の対象プラン（アフィリエイト・プレミアム）ではありません"
+_REFERRER_IN_TRIAL = "紹介者が無料お試し期間中（お試し期間中の紹介特典は発生しません）"
 
 
 def _referrer_rank(plan: str) -> int:
@@ -329,8 +335,8 @@ def _active_subscription_of(customer_id: str):
     alive = [s for s in subs.auto_paging_iter() if _get(s, "status") in ("active", "trialing", "past_due")]
     if not alive:
         return None
-    # 紹介特典を受け取れるプランを優先する
-    alive.sort(key=lambda s: _referrer_rank(_plan_of_subscription(s)))
+    # 紹介特典を受け取れるプランを優先する（同じプランなら、お試し中でない契約を優先）
+    alive.sort(key=lambda s: (_referrer_rank(_plan_of_subscription(s)), _get(s, "status") == "trialing"))
     return alive[0]
 
 
@@ -440,6 +446,72 @@ def _send_welcome_mail(session):
         welcome_mail.send_for_checkout(session, OTHER_SERVICE_AMOUNTS, amount=amount, trial_end=trial_end)
     except Exception as error:  # noqa: BLE001
         print(f"お礼メールの送信でエラー：{error}")
+
+
+# ---------------------------------------------------------------------------
+# 7日間無料のお試し版の申し込み（HPのボタン → Bot の /reje/trial → Stripe の決済画面）
+# Stripe の料金表は1つに4商品までなので、お試し版は料金表を使わず、Bot が決済画面を作る
+# ---------------------------------------------------------------------------
+
+TRIAL_DAYS = int(os.getenv("TRIAL_DAYS", "7") or 7)
+TRIAL_CANCEL_URL = os.getenv("TRIAL_CANCEL_URL", "https://resense-inc.com/reje/#join")
+# お試し版の価格ID（任意）。無ければ「お試し」を名前に含む商品の月額の価格を、金額で探す
+_TRIAL_PLANS = {
+    "affiliate": (PLAN_AFFILIATE, 3300, "STRIPE_PRICE_TRIAL_AFFILIATE"),
+    "premium": (PLAN_CREATOR, 4400, "STRIPE_PRICE_TRIAL_PREMIUM"),
+}
+_trial_price_cache: dict[str, str] = {}
+
+
+def _trial_price_id(plan_key: str) -> str:
+    plan, amount, env = _TRIAL_PLANS[plan_key]
+    if os.getenv(env, "").strip():
+        return os.getenv(env, "").strip()
+    if plan_key in _trial_price_cache:
+        return _trial_price_cache[plan_key]
+    fallback = ""
+    prices = _stripe().Price.list(active=True, currency="jpy", type="recurring", limit=100, expand=["data.product"])
+    for price in prices.auto_paging_iter():
+        if _get(price, "unit_amount") != amount or _get(price, "recurring", "interval") != "month":
+            continue
+        if price["id"] in ADDON_PRICE_IDS or not _get(price, "product", "active", default=True):
+            continue
+        name = _get(price, "product", "name", default="") or ""
+        if "お試し" in name or "トライアル" in name:
+            _trial_price_cache[plan_key] = price["id"]
+            return price["id"]
+        if not fallback and "リジェ" in name:
+            fallback = price["id"]
+    if not fallback:
+        raise ReferralError("お試し版のプランが見つかりません。運営にお問い合わせください。")
+    _trial_price_cache[plan_key] = fallback
+    return fallback
+
+
+def create_trial_checkout(plan_key: str, ref: str, base_url: str) -> str:
+    """お試し版（7日間無料）の決済画面を作り、そのURLを返す。決済後は Bot の /join（Discordに参加）へ戻す。"""
+    if plan_key not in _TRIAL_PLANS:
+        raise ReferralError("プランの指定が正しくありません。もう一度お申し込みのページからお進みください。")
+    plan, amount, _ = _TRIAL_PLANS[plan_key]
+    params = {
+        "mode": "subscription",
+        "line_items": [{"price": _trial_price_id(plan_key), "quantity": 1}],
+        "subscription_data": {"trial_period_days": TRIAL_DAYS},
+        "payment_method_collection": "always",  # お試しでもカードの登録は必須（8日目に自動で引き落とす）
+        "success_url": base_url.rstrip("/") + "/join?session_id={CHECKOUT_SESSION_ID}",
+        "cancel_url": TRIAL_CANCEL_URL,
+        "locale": "ja",
+        "custom_text": {"submit": {"message": (
+            f"{plan}（月額{amount:,}円・税込）の{TRIAL_DAYS}日間無料お試しです。"
+            f"無料期間が終わる{TRIAL_DAYS + 1}日目に、ご登録のカードから月額会費を自動でお引き落としします。"
+            "無料期間中にご解約いただければ料金はかかりません。お試し期間中は紹介特典は発生しません。"
+        )}},
+    }
+    code = (ref or "").strip().upper()
+    if _CODE_PATTERN.match(code) and _find_code(code) is not None:
+        params["client_reference_id"] = code  # 紹介リンクから来た人（料金表と同じく紹介として記録する）
+    session = _stripe().checkout.Session.create(**params)
+    return session["url"]
 
 
 def _plan_amount(subscription) -> int:
@@ -895,6 +967,9 @@ def _record_invoice(invoice):
         item["メモ"] = "紹介者のStripeの契約が見つかりません（付与日に再確認）"
     elif referrer_sub is None or _plan_of_subscription(referrer_sub) not in REFERRER_PLANS:
         item.update({"状態": STATUS_EXCLUDED, "メモ": _NOT_REFERRER_PLAN})
+    elif _get(referrer_sub, "status") == "trialing":
+        # 無料お試し期間中の紹介者には特典なし（お試しが終わってからの支払い分から対象）
+        item.update({"状態": STATUS_EXCLUDED, "メモ": _REFERRER_IN_TRIAL})
     _append(SHEET_REWARDS, item)
 
 
@@ -994,6 +1069,9 @@ def grant_due_rewards() -> dict:
                 elif "紹介者のStripeの契約が見つかりません" in row["メモ"] and _plan_of_subscription(referrer_sub) not in REFERRER_PLANS:
                     row.update({"状態": STATUS_EXCLUDED, "メモ": _NOT_REFERRER_PLAN})
                     result["excluded"] += 1
+                elif "紹介者のStripeの契約が見つかりません" in row["メモ"] and _get(referrer_sub, "status") == "trialing":
+                    row.update({"状態": STATUS_EXCLUDED, "メモ": _REFERRER_IN_TRIAL})
+                    result["excluded"] += 1
                 else:
                     amount = int(row["報酬額"] or 0)
                     if referrer["id"] not in outstanding:
@@ -1068,12 +1146,26 @@ def sync_all_subscriptions() -> int:
     return count
 
 
+def _referrer_trial_end(code_row: dict) -> str:
+    """紹介者が無料お試し期間中なら、お試しの終わりの日（YYYY-MM-DD）。お試し中でなければ空。"""
+    if is_exempt(code_row) or not is_configured():
+        return ""
+    try:
+        _, sub = _referrer_customer(code_row)
+    except Exception as error:  # noqa: BLE001 - 表示のためだけなので、確かめられなければ出さない
+        print(f"紹介者のお試し期間を確認できませんでした：{error}")
+        return ""
+    if sub is None or _get(sub, "status") != "trialing":
+        return ""
+    return _date_text(_get(sub, "trial_end"))
+
+
 def member_summary(discord_id: str) -> dict:
     """紹介者本人向けの集計（紹介した人数・付与済み・予定の報酬）。"""
     with _lock:
         mine = get_code_for_member(discord_id)
         if mine is None:
-            return {"referred": 0, "granted": 0, "credit": 0, "transfer": 0, "scheduled": 0}
+            return {"referred": 0, "granted": 0, "credit": 0, "transfer": 0, "scheduled": 0, "trial_end": ""}
         code = mine["紹介コード"]
         referred = sum(1 for r in _rows(SHEET_REFERRALS) if r["紹介コード"] == code)
         rewards = [r for r in _rows(SHEET_REWARDS) if r["紹介コード"] == code]
@@ -1083,4 +1175,5 @@ def member_summary(discord_id: str) -> dict:
         "credit": sum(int(r["会費から差し引き"] or 0) for r in rewards if r["状態"] == STATUS_GRANTED),
         "transfer": sum(int(r["振込"] or 0) for r in rewards if r["状態"] == STATUS_GRANTED),
         "scheduled": sum(int(r["報酬額"] or 0) for r in rewards if r["状態"] == STATUS_SCHEDULED),
+        "trial_end": _referrer_trial_end(mine),
     }
