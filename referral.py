@@ -448,6 +448,72 @@ def _send_welcome_mail(session):
         print(f"お礼メールの送信でエラー：{error}")
 
 
+# ---------------------------------------------------------------------------
+# 7日間無料のお試し版の申し込み（HPのボタン → Bot の /reje/trial → Stripe の決済画面）
+# Stripe の料金表は1つに4商品までなので、お試し版は料金表を使わず、Bot が決済画面を作る
+# ---------------------------------------------------------------------------
+
+TRIAL_DAYS = int(os.getenv("TRIAL_DAYS", "7") or 7)
+TRIAL_CANCEL_URL = os.getenv("TRIAL_CANCEL_URL", "https://resense-inc.com/reje/#join")
+# お試し版の価格ID（任意）。無ければ「お試し」を名前に含む商品の月額の価格を、金額で探す
+_TRIAL_PLANS = {
+    "affiliate": (PLAN_AFFILIATE, 3300, "STRIPE_PRICE_TRIAL_AFFILIATE"),
+    "premium": (PLAN_CREATOR, 4400, "STRIPE_PRICE_TRIAL_PREMIUM"),
+}
+_trial_price_cache: dict[str, str] = {}
+
+
+def _trial_price_id(plan_key: str) -> str:
+    plan, amount, env = _TRIAL_PLANS[plan_key]
+    if os.getenv(env, "").strip():
+        return os.getenv(env, "").strip()
+    if plan_key in _trial_price_cache:
+        return _trial_price_cache[plan_key]
+    fallback = ""
+    prices = _stripe().Price.list(active=True, currency="jpy", type="recurring", limit=100, expand=["data.product"])
+    for price in prices.auto_paging_iter():
+        if _get(price, "unit_amount") != amount or _get(price, "recurring", "interval") != "month":
+            continue
+        if price["id"] in ADDON_PRICE_IDS or not _get(price, "product", "active", default=True):
+            continue
+        name = _get(price, "product", "name", default="") or ""
+        if "お試し" in name or "トライアル" in name:
+            _trial_price_cache[plan_key] = price["id"]
+            return price["id"]
+        if not fallback and "リジェ" in name:
+            fallback = price["id"]
+    if not fallback:
+        raise ReferralError("お試し版のプランが見つかりません。運営にお問い合わせください。")
+    _trial_price_cache[plan_key] = fallback
+    return fallback
+
+
+def create_trial_checkout(plan_key: str, ref: str, base_url: str) -> str:
+    """お試し版（7日間無料）の決済画面を作り、そのURLを返す。決済後は Bot の /join（Discordに参加）へ戻す。"""
+    if plan_key not in _TRIAL_PLANS:
+        raise ReferralError("プランの指定が正しくありません。もう一度お申し込みのページからお進みください。")
+    plan, amount, _ = _TRIAL_PLANS[plan_key]
+    params = {
+        "mode": "subscription",
+        "line_items": [{"price": _trial_price_id(plan_key), "quantity": 1}],
+        "subscription_data": {"trial_period_days": TRIAL_DAYS},
+        "payment_method_collection": "always",  # お試しでもカードの登録は必須（8日目に自動で引き落とす）
+        "success_url": base_url.rstrip("/") + "/join?session_id={CHECKOUT_SESSION_ID}",
+        "cancel_url": TRIAL_CANCEL_URL,
+        "locale": "ja",
+        "custom_text": {"submit": {"message": (
+            f"{plan}（月額{amount:,}円・税込）の{TRIAL_DAYS}日間無料お試しです。"
+            f"無料期間が終わる{TRIAL_DAYS + 1}日目に、ご登録のカードから月額会費を自動でお引き落としします。"
+            "無料期間中にご解約いただければ料金はかかりません。お試し期間中は紹介特典は発生しません。"
+        )}},
+    }
+    code = (ref or "").strip().upper()
+    if _CODE_PATTERN.match(code) and _find_code(code) is not None:
+        params["client_reference_id"] = code  # 紹介リンクから来た人（料金表と同じく紹介として記録する）
+    session = _stripe().checkout.Session.create(**params)
+    return session["url"]
+
+
 def _plan_amount(subscription) -> int:
     """契約のプランの月額（チャンネルの追加料金は除く）。分からなければ 0。"""
     for item in _get(subscription, "items", "data", default=[]) or []:
