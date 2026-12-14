@@ -269,10 +269,6 @@ def build_new_member_profile_embed(member: discord.Member, profile: dict) -> dis
     else:
         text = "未入力"
     embed.add_field(name="業種 / 事業・活動内容", value=text[:1024], inline=False)
-
-    urls = profile.get("urls") or []
-    if urls:
-        embed.add_field(name="URL", value="\n".join(urls)[:1024], inline=False)
     return embed
 
 
