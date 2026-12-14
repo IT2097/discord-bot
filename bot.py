@@ -2397,6 +2397,44 @@ async def count_channels(ctx: commands.Context):
     await ctx.send("\n".join(lines))
 
 
+async def _auto_link_contract(member: discord.Member, email: str, name: str, interaction: discord.Interaction, send):
+    """
+    名前登録のときに、まだDiscordと結び付いていないStripeの契約を探して結び付ける（referral.auto_link_new_member）。
+    決済後の参加ページを通らずに招待リンクなどから参加した人にも、プランのロール（⭐️・🌟）が付くようにする。
+    失敗しても名前登録は続ける。結果は id同期ログ に知らせる。
+    """
+    if not referral.is_configured():
+        return
+    keys = _name_keys(name) | _name_keys(member.global_name or "")
+    try:
+        result = await asyncio.to_thread(referral.auto_link_new_member, str(member.id), email, keys, _name_keys)
+    except Exception as error:  # noqa: BLE001
+        print(f"契約の自動の結び付けに失敗：{member}（{member.id}）：{error}")
+        await send(f"⚠️ {member.mention} さんの契約の自動の結び付けでエラー：{error}",
+                   allowed_mentions=discord.AllowedMentions.none())
+        return
+    if result["status"] == "already":
+        return
+    if result["status"] == "linked":
+        plans = "、".join(result["plans"])
+        await interaction.followup.send(f"お申し込みの契約（{plans}）と連携しました。プランのロールが付きます。", ephemeral=True)
+        await send(f"🔗 {member.mention} さんを、{result['by']}でStripeの契約（{plans}）と自動で結び付けました。",
+                   allowed_mentions=discord.AllowedMentions.none())
+        return
+    if email.strip():
+        await interaction.followup.send(
+            "入力されたメールアドレスでお申し込みが見つかりませんでした。運営が確認しますので、そのままお進みください。",
+            ephemeral=True,
+        )
+    reason = "同じ名前の契約が複数あります" if result["status"] == "ambiguous" else "契約が見つかりませんでした"
+    await send(
+        f"⚠️ {member.mention} さん（名前：{name}" + (f"／メール：{email.strip()}" if email.strip() else "")
+        + f"）は、Stripeの契約と結び付いていません（{reason}）。"
+        "契約がある方なら `!契約紐付け @会員 メールアドレス` で結び付けてください。",
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
+
 class NameModal(discord.ui.Modal, title="名前を登録"):
     """
     「名前を登録する」ボタンを押すと開くフォーム。姓・名を入力してもらい、
@@ -2410,6 +2448,13 @@ class NameModal(discord.ui.Modal, title="名前を登録"):
         placeholder="例：山田太郎、やまちゃん",
         min_length=1,
         max_length=32,
+    )
+    # 決済後の参加ページを通らずに来た人の、Stripeの契約を探すため（プランのロールを付ける）
+    stripe_email = discord.ui.TextInput(
+        label="お申し込み時のメールアドレス（任意）",
+        placeholder="お支払いのときに入力したメールアドレス",
+        required=False,
+        max_length=120,
     )
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -2468,6 +2513,8 @@ class NameModal(discord.ui.Modal, title="名前を登録"):
                 await channel.send(*args, **kwargs)
 
         await run_id_sync(guild, send)
+
+        await _auto_link_contract(member, self.stripe_email.value, full_name, interaction, send)
 
         profile = sheets_client.find_member(str(member.id), force_refresh=True)
 

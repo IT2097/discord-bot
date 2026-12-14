@@ -824,6 +824,52 @@ def link_by_email(discord_id: str, email: str) -> list[str]:
     return plans
 
 
+def auto_link_new_member(discord_id: str, email: str, name_keys: set[str], keys_of) -> dict:
+    """
+    決済後の参加ページを通らずにサーバーに来た人（招待リンクから参加した人など）の、名前登録のときに呼ぶ。
+    まだ誰とも結び付いていない続いている契約を探して、DiscordIDを結び付ける（ロールも自動で付く）。
+      1. メールアドレスの入力があれば、Stripeの顧客のメールアドレスで探す
+      2. 見つからなければ、名前（keys_of でそろえた形）が「契約者一覧」の1件だけと一致するときに結び付ける
+    他の人と結び付いている契約は、取り違え・なりすまし防止のため対象にしない。
+    戻り値：{"status": "already"|"linked"|"not_found"|"ambiguous", "plans": [...], "by": "メールアドレス"|"名前"|""}
+    """
+    result = {"status": "not_found", "plans": [], "by": ""}
+    if alive_subscriptions_of(discord_id):
+        result["status"] = "already"
+        return result
+
+    targets = {}
+    email = (email or "").strip()
+    if email:
+        for address in dict.fromkeys([email, email.lower()]):  # Stripe の検索は大文字小文字を区別する
+            for customer in _stripe().Customer.list(email=address, limit=10).auto_paging_iter():
+                for s in _stripe().Subscription.list(customer=customer["id"], status="all", limit=20).auto_paging_iter():
+                    if _get(s, "status") in _ALIVE_STATUSES and not _is_other_service(s) \
+                            and not _get(s, "metadata", "discord_id", default=""):
+                        targets[s["id"]] = s
+        if targets:
+            result["by"] = "メールアドレス"
+
+    if not targets and name_keys:
+        with _lock:
+            rows = [r for r in unlinked_subscribers() if keys_of(r["名前"]) & name_keys]
+        if len(rows) > 1:
+            result["status"] = "ambiguous"
+            return result
+        if rows:
+            subscription = _stripe().Subscription.retrieve(rows[0]["StripeサブスクリプションID"])
+            if not _get(subscription, "metadata", "discord_id", default=""):
+                targets[subscription["id"]] = subscription
+                result["by"] = "名前"
+
+    for subscription in targets.values():
+        link_discord(subscription["id"], discord_id)
+        result["plans"].append(_plan_of_subscription(subscription))
+    if targets:
+        result["status"] = "linked"
+    return result
+
+
 def cancel_on_leave(discord_id: str) -> list[dict]:
     """
     サーバーから退出した人の、Discordと結び付いた契約を「今の支払い期間の終わりで解約」にする。
