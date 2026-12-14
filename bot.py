@@ -19,6 +19,7 @@ import referral
 import sales
 import referral_views
 import inquiry
+import guide
 import member_archive
 import profile_edit
 import profile_sheet
@@ -502,7 +503,10 @@ async def setup_unverified_role(ctx: commands.Context):
 
     count = 0
     failed = 0
+    guide_channel = guide.find_guide_channel(ctx.guild)
     for channel in ctx.guild.channels:
+        if channel == guide_channel:
+            continue  # ご利用ガイドは、入会直後の人にも読んでもらうため見えるままにする
         try:
             await channel.set_permissions(role, view_channel=False)
             count += 1
@@ -510,6 +514,8 @@ async def setup_unverified_role(ctx: commands.Context):
             failed += 1
 
     message = f"✅ {count}件のチャンネルを「{UNVERIFIED_ROLE_NAME}」ロールから見えないようにしました。"
+    if guide_channel is not None:
+        message += f"\n（{guide_channel.mention} は、入会直後の人にも読んでもらうため見えるままにしています）"
     if failed:
         message += f"\n⚠️ {failed}件は権限不足のため設定できませんでした。"
     await ctx.send(message)
@@ -684,6 +690,98 @@ async def post_inquiry_panel(ctx: commands.Context):
     except discord.HTTPException as error:
         await ctx.send(f"⚠️ 権限の設定に失敗しました：{error}（このメッセージは1分後に消えます）", delete_after=60)
     await ctx.send(inquiry.PANEL_TEXT, view=inquiry.InquiryPanel())
+
+
+async def _guide_channel_for(ctx: commands.Context) -> discord.TextChannel | None:
+    """コマンドを打ったチャンネルがご利用ガイドならそこ、違えばサーバー内のご利用ガイドのチャンネル。"""
+    if isinstance(ctx.channel, discord.TextChannel) and guide.GUIDE_CHANNEL_NAME in ctx.channel.name:
+        return ctx.channel
+    channel = guide.find_guide_channel(ctx.guild)
+    if channel is None:
+        await ctx.send(f"名前に「{guide.GUIDE_CHANNEL_NAME}」が入ったテキストチャンネルが見つかりません。先にチャンネルを作ってください。")
+    return channel
+
+
+@bot.command(name="ガイド設置")
+@is_admin()
+async def post_guide(ctx: commands.Context, mode: str = ""):
+    """
+    「🔰ご利用ガイド」チャンネルに、使い方の案内を投稿する管理者向けコマンド（どのチャンネルで打ってもOK）。
+    ・すでに投稿してあれば、文章だけ最新の内容に書き換える（付けた画像は残る）
+    ・あわせて、だれでも見られて書き込みはできない権限にする（入会直後の「未登録」の人にも見える）
+    ・「!ガイド設置 作り直し」で、今あるガイドを消して投稿し直す（画像も消えるので注意）
+    文章は guide.py の SECTIONS で変更できる。
+    """
+    channel = await _guide_channel_for(ctx)
+    if channel is None:
+        return
+    if ctx.channel == channel:
+        try:
+            await ctx.message.delete()
+        except discord.HTTPException:
+            pass
+    problems = await guide.setup_permissions(
+        channel,
+        discord.utils.get(ctx.guild.roles, name=MEMBER_ROLE_NAME),
+        discord.utils.get(ctx.guild.roles, name=UNVERIFIED_ROLE_NAME),
+    )
+    try:
+        result = await guide.post_or_update(channel, rebuild=(mode == "作り直し"))
+    except discord.HTTPException as error:
+        await ctx.send(f"⚠️ ガイドを投稿できませんでした：{error}", delete_after=60 if ctx.channel == channel else None)
+        return
+    text = (
+        f"✅ {channel.mention} のガイドを更新しました"
+        f"（新しく投稿 {result['posted']}件／書き換え {result['edited']}件／削除 {result['removed']}件）\n"
+        "画像を付けるときは、画像を添付して `!ガイド画像 番号` と打ってください。\n"
+        + guide.section_list_text()
+    )
+    if problems:
+        text += "\n⚠️ " + "\n".join(problems)
+    await ctx.send(text, delete_after=60 if ctx.channel == channel else None)
+
+
+@bot.command(name="ガイド画像")
+@is_admin()
+async def set_guide_image(ctx: commands.Context, number: int, action: str = ""):
+    """
+    ご利用ガイドの number 番目に画像を付ける管理者向けコマンド（どのチャンネルで打ってもOK）。
+    使い方：画像を添付して「!ガイド画像 2」（すでに画像があれば差し替え）
+    　　　　画像を外すときは「!ガイド画像 2 削除」
+    """
+    channel = await _guide_channel_for(ctx)
+    if channel is None:
+        return
+    in_guide = ctx.channel == channel
+    if not 1 <= number <= len(guide.SECTIONS):
+        await ctx.send(f"番号は 1〜{len(guide.SECTIONS)} で指定してください。\n" + guide.section_list_text(),
+                       delete_after=60 if in_guide else None)
+        return
+
+    attachment = None
+    if action != "削除":
+        attachment = next((a for a in ctx.message.attachments if guide.is_image(a)), None)
+        if attachment is None:
+            await ctx.send("画像を添付して打ってください。例：画像を選んでから `!ガイド画像 2`",
+                           delete_after=60 if in_guide else None)
+            return
+    try:
+        await guide.set_image(channel, number, attachment)
+    except LookupError as error:
+        await ctx.send(str(error), delete_after=60 if in_guide else None)
+        return
+    except discord.HTTPException as error:
+        await ctx.send(f"⚠️ 画像を設定できませんでした：{error}", delete_after=60 if in_guide else None)
+        return
+
+    title = guide.SECTIONS[number - 1]["title"]
+    done = "外しました" if attachment is None else "設定しました"
+    if in_guide:
+        try:
+            await ctx.message.delete()  # ガイドの中にコマンドが残らないように消す（画像はコピー済み）
+        except discord.HTTPException:
+            pass
+    await ctx.send(f"✅ {number}番「{title}」の画像を{done}。", delete_after=60 if in_guide else None)
 
 
 @bot.command(name="マッチング解除")
@@ -2885,9 +2983,12 @@ async def on_member_join(member: discord.Member):
         except discord.Forbidden:
             print(f"「{NAME_REGISTER_CHANNEL_NAME}」チャンネルの権限設定に失敗しました。")
 
+        guide_channel = guide.find_guide_channel(guild)
+        guide_line = f"\n使い方は {guide_channel.mention} にまとめています。ぜひご覧ください。" if guide_channel else ""
         await register_channel.send(
             f"🎉 {member.mention} さん、ようこそ！\n"
-            "会員情報と連携するために、まずは名前を登録してください（本名・ニックネームどちらでもOKです）。",
+            "会員情報と連携するために、まずは名前を登録してください（本名・ニックネームどちらでもOKです）。"
+            + guide_line,
             view=NameRegisterView(),
         )
     else:
