@@ -3,6 +3,7 @@
 
 ・ガイドは STEP ごとに1つのメッセージ（埋め込み）に分けて投稿する。
   STEP ごとに画像を1枚付けられる（!ガイド画像 番号 に画像を添付して打つ）。
+・最初から用意してある画像（guide_images フォルダ）は、!ガイド設置 のときに自動で付く。
 ・文章を直したいときは、このファイルの SECTIONS を書き換えて、!ガイド設置 を打ち直す。
   付けてある画像はそのまま残る。
 ・入会したばかりの「未登録」の人にも見えるようにする（ほかのチャンネルは見えないため、
@@ -24,10 +25,14 @@ _FOOTER_PREFIX = "🔰 ご利用ガイド "
 
 _COLOR = discord.Color.from_rgb(46, 160, 220)
 
+# 最初から用意してある画像を置いているフォルダ
+_IMAGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "guide_images")
+
 # 文章の中の {名前登録} などは、そのチャンネルへのリンクに置き換わる
 SECTIONS: list[dict] = [
     {
         "title": "🌸 リジェコミュニティへようこそ！",
+        "image": "1_welcome.png",
         "body": (
             "ご入会ありがとうございます。\n"
             "このチャンネルでは、リジェコミュニティの使い方をご案内します。\n"
@@ -36,6 +41,7 @@ SECTIONS: list[dict] = [
     },
     {
         "title": "STEP 1｜名前を登録する",
+        "image": "2_step1.png",
         "body": (
             "{名前登録} の「**名前を登録する**」ボタンを押してください。\n"
             "フォームが開くので、お名前（本名・ニックネームどちらでもOK）やプロフィールを入力します。\n\n"
@@ -45,6 +51,7 @@ SECTIONS: list[dict] = [
     },
     {
         "title": "STEP 2｜気になる会員にマッチングを申請する",
+        "image": "3_step2.png",
         "body": (
             "{マッチング申請} に貼ってあるリンクから、会員一覧のページを開きます。\n"
             "気になる会員がいたら、そのページから申請してください。"
@@ -52,6 +59,7 @@ SECTIONS: list[dict] = [
     },
     {
         "title": "STEP 3｜届いた申請に答える",
+        "image": "4_step3.png",
         "body": (
             "あなたに申請が届くと、{承認} の中に**あなただけが見られるスレッド**が作られます。\n"
             "スレッドの中のボタンから「承認する」か「断る」を選んでください。\n\n"
@@ -61,6 +69,7 @@ SECTIONS: list[dict] = [
     },
     {
         "title": "STEP 4｜マッチングルームでやり取りする",
+        "image": "5_step4.png",
         "body": (
             "マッチングが成立すると、{マッチングルーム} の中に**2人だけのスレッド**が作られます。\n"
             "あとは、そのスレッドの中で自由にやり取りしてください。\n\n"
@@ -70,6 +79,7 @@ SECTIONS: list[dict] = [
     },
     {
         "title": "💡 困ったときは",
+        "image": "6_help.png",
         "body": (
             "・プロフィールを直したい → {プロフィール編集}\n"
             "・プランを変えたい → {プラン変更}\n"
@@ -89,6 +99,17 @@ SECTIONS: list[dict] = [
         ),
     },
 ]
+
+
+def _default_image(number: int) -> discord.File | None:
+    """number 番目のガイドに最初から用意してある画像（無ければ None）。"""
+    name = SECTIONS[number - 1].get("image")
+    if not name:
+        return None
+    path = os.path.join(_IMAGE_DIR, name)
+    if not os.path.exists(path):
+        return None
+    return discord.File(path, filename=f"guide_{number}{os.path.splitext(name)[1]}")
 
 
 def find_guide_channel(guild: discord.Guild) -> discord.TextChannel | None:
@@ -176,7 +197,7 @@ async def setup_permissions(channel: discord.TextChannel, member_role, unverifie
 async def post_or_update(channel: discord.TextChannel, rebuild: bool = False) -> dict:
     """
     ガイドを投稿する。すでに投稿してあれば、文章だけ書き換える（画像はそのまま残す）。
-    rebuild=True のときは、今あるガイドを消してから投稿し直す（画像も消える）。
+    rebuild=True のときは、今あるガイドを消してから投稿し直す（自分で付けた画像は、用意してある画像に戻る）。
     """
     existing = await guide_messages(channel)
     if rebuild:
@@ -191,13 +212,20 @@ async def post_or_update(channel: discord.TextChannel, rebuild: bool = False) ->
     for number in range(1, len(SECTIONS) + 1):
         message = existing.get(number)
         if message is None:
-            message = await channel.send(embed=build_embed(channel.guild, number))
+            file = _default_image(number)
+            embed = build_embed(channel.guild, number, file.filename if file else None)
+            message = await (channel.send(embed=embed, file=file) if file else channel.send(embed=embed))
             posted += 1
             if number == 1:
                 try:
                     await message.pin()
                 except discord.HTTPException:
                     pass
+            continue
+        if not message.attachments and (file := _default_image(number)) is not None:
+            # 画像が付いていないガイドには、用意してある画像を付ける
+            await message.edit(embed=build_embed(channel.guild, number, file.filename), attachments=[file])
+            edited += 1
             continue
         image = message.attachments[0].filename if message.attachments else None
         embed = build_embed(channel.guild, number, image)
@@ -216,6 +244,18 @@ async def post_or_update(channel: discord.TextChannel, rebuild: bool = False) ->
             except discord.HTTPException:
                 pass
     return {"posted": posted, "edited": edited, "removed": removed}
+
+
+async def delete_all(channel: discord.TextChannel) -> int:
+    """チャンネルにあるガイドのメッセージをすべて消す。消した数を返す。"""
+    deleted = 0
+    for message in (await guide_messages(channel)).values():
+        try:
+            await message.delete()
+            deleted += 1
+        except discord.HTTPException:
+            pass
+    return deleted
 
 
 async def set_image(channel: discord.TextChannel, number: int, attachment: discord.Attachment | None) -> None:

@@ -709,7 +709,8 @@ async def post_guide(ctx: commands.Context, mode: str = ""):
     「🔰ご利用ガイド」チャンネルに、使い方の案内を投稿する管理者向けコマンド（どのチャンネルで打ってもOK）。
     ・すでに投稿してあれば、文章だけ最新の内容に書き換える（付けた画像は残る）
     ・あわせて、だれでも見られて書き込みはできない権限にする（入会直後の「未登録」の人にも見える）
-    ・「!ガイド設置 作り直し」で、今あるガイドを消して投稿し直す（画像も消えるので注意）
+    ・「!ガイド設置 作り直し」で、今あるガイドを消して投稿し直す（自分で付けた画像は、用意してある画像に戻る）
+    ・画像が付いていないガイドには、guide_images フォルダに用意してある画像を自動で付ける
     文章は guide.py の SECTIONS で変更できる。
     """
     channel = await _guide_channel_for(ctx)
@@ -739,6 +740,26 @@ async def post_guide(ctx: commands.Context, mode: str = ""):
     if problems:
         text += "\n⚠️ " + "\n".join(problems)
     await ctx.send(text, delete_after=60 if ctx.channel == channel else None)
+
+
+@bot.command(name="ガイド削除")
+@is_admin()
+async def delete_guide(ctx: commands.Context):
+    """ご利用ガイドのチャンネルから、botが投稿したガイドをすべて消す管理者向けコマンド（どのチャンネルで打ってもOK）。"""
+    channel = await _guide_channel_for(ctx)
+    if channel is None:
+        return
+    in_guide = ctx.channel == channel
+    if in_guide:
+        try:
+            await ctx.message.delete()
+        except discord.HTTPException:
+            pass
+    deleted = await guide.delete_all(channel)
+    await ctx.send(
+        f"🗑️ {channel.mention} のガイドを {deleted}件 消しました。もう一度出すときは `!ガイド設置` と打ってください。",
+        delete_after=60 if in_guide else None,
+    )
 
 
 @bot.command(name="ガイド画像")
