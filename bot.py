@@ -49,6 +49,9 @@ ID_SYNC_LOG_CHANNEL_NAME = os.getenv("ID_SYNC_LOG_CHANNEL_NAME", "id同期ログ
 # DMではなく、名前登録チャンネル内でメンション付きで通知するために使うチャンネル名
 NAME_REGISTER_CHANNEL_NAME = os.getenv("NAME_REGISTER_CHANNEL_NAME", "名前登録")
 
+# 名前登録（プロフィール入力）が完了した新規会員のプロフィールを自動投稿するチャンネル名
+NEW_MEMBER_PROFILE_CHANNEL_NAME = os.getenv("NEW_MEMBER_PROFILE_CHANNEL_NAME", "新規会員プロフィール")
+
 
 def find_id_sync_log_channel(guild: discord.Guild) -> discord.TextChannel | None:
     """
@@ -228,14 +231,86 @@ def _format_role_result(role_result: dict) -> list[str]:
     return lines
 
 
+def find_new_member_profile_channel(guild: discord.Guild) -> discord.TextChannel | None:
+    """
+    「新規会員プロフィール」チャンネルを探す。
+    名前が完全に一致するものを優先し、なければその名前で始まるチャンネル（後ろに絵文字付きなど）を使う。
+    """
+    exact = discord.utils.get(guild.text_channels, name=NEW_MEMBER_PROFILE_CHANNEL_NAME)
+    if exact is not None:
+        return exact
+    return next(
+        (ch for ch in guild.text_channels if ch.name.startswith(NEW_MEMBER_PROFILE_CHANNEL_NAME)),
+        None,
+    )
+
+
+def build_new_member_profile_embed(member: discord.Member, profile: dict) -> discord.Embed:
+    """スプレッドシートのプロフィール（sheets_client.find_member の戻り値）を、紹介用の埋め込みにする。"""
+    embed = discord.Embed(
+        title=f"🌱 新規会員：{profile.get('name') or member.display_name} さん",
+        color=discord.Color.green(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    embed.set_thumbnail(url=member.display_avatar.url)
+    embed.add_field(name="年齢", value=profile.get("age") or "未入力", inline=True)
+    embed.add_field(name="性別", value=profile.get("gender") or "未入力", inline=True)
+    embed.add_field(
+        name="活動地域",
+        value=sheets_client.format_locations(profile.get("locations") or [], separator="\n") or "未入力",
+        inline=False,
+    )
+
+    businesses = profile.get("businesses") or []
+    if businesses:
+        text = "\n".join(
+            f"・【{biz.get('type') or '業種未入力'}】{biz.get('content') or ''}" for biz in businesses
+        )
+    else:
+        text = "未入力"
+    embed.add_field(name="業種 / 事業・活動内容", value=text[:1024], inline=False)
+    return embed
+
+
+async def _post_new_member_profile(member: discord.Member):
+    """
+    登録が完了した新規会員のプロフィールを「新規会員プロフィール」チャンネルに自動投稿する。
+    ここで失敗しても登録自体は完了させたいので、エラーはログに出すだけにする。
+    """
+    channel = find_new_member_profile_channel(member.guild)
+    if channel is None:
+        print(f"「{NEW_MEMBER_PROFILE_CHANNEL_NAME}」チャンネルが見つからないため、プロフィールを投稿できませんでした。")
+        return
+
+    try:
+        profile = await asyncio.to_thread(sheets_client.find_member, str(member.id), True)
+    except Exception as error:  # noqa: BLE001
+        print(f"新規会員プロフィールの取得に失敗しました（{member}）：{error}")
+        return
+    if profile is None:
+        print(f"{member}（{member.id}）のプロフィールがスプレッドシートに見つからないため、投稿をスキップしました。")
+        return
+
+    try:
+        await channel.send(
+            content=f"{member.mention} さんが新しく参加しました！よろしくお願いします🎉",
+            embed=build_new_member_profile_embed(member, profile),
+            allowed_mentions=discord.AllowedMentions(users=False),  # 本人に通知が飛ばないようにする
+        )
+    except discord.HTTPException as error:
+        print(f"「{channel.name}」へのプロフィール投稿に失敗しました：{error}")
+
+
 async def _finish_registration(member: discord.Member):
     """
     本名登録が完了したメンバーの制限を解除する。
     「未登録」ロールを外して「会員」ロールを付与し、名前登録チャンネルに
     一時的に付与していた本人専用の閲覧権限も片付ける。
+    最後に「新規会員プロフィール」チャンネルへプロフィールを自動投稿する。
     """
     await _remove_unverified_role(member)
     await _grant_member_role(member)
+    await _post_new_member_profile(member)
 
     register_channel = discord.utils.get(member.guild.text_channels, name=NAME_REGISTER_CHANNEL_NAME)
     if register_channel is not None:
