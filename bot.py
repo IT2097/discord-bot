@@ -1349,7 +1349,7 @@ async def setup_read_only_channels(ctx: commands.Context):
 async def setup_room_parent_command(ctx: commands.Context):
     """
     マッチングルームをスレッドで作るための「マッチングルーム」チャンネルの権限を設定する管理者向けコマンド。
-    （「マッチングルーム一覧」カテゴリの中に「マッチングルーム」チャンネルを先に作っておく）
+    （「マッチングルーム」チャンネルを先に作っておく。カテゴリはどこでもよい）
     """
     role = discord.utils.get(ctx.guild.roles, name=MEMBER_ROLE_NAME)
     try:
@@ -1428,7 +1428,7 @@ async def migrate_rooms(ctx: commands.Context, *, target: str):
     """
     target = target.strip()
     if match_views.find_room_parent(ctx.guild) is None:
-        await ctx.send(f"先に「{match_views.MATCH_CATEGORY_NAME}」カテゴリの中に「{match_views.MATCH_ROOM_CHANNEL_NAME}」チャンネルを作り、`!マッチングルーム設定` を打ってください。")
+        await ctx.send(f"先に「{match_views.MATCH_ROOM_CHANNEL_NAME}」チャンネルを作り、`!マッチングルーム設定` を打ってください。")
         return
 
     if ctx.message.channel_mentions:
