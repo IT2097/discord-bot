@@ -110,22 +110,21 @@ ROOM_PARENT_BOT_PERMISSIONS = dict(
 def find_room_parent(guild: discord.Guild) -> discord.TextChannel | None:
     """
     スレッドを作る親の「マッチングルーム」チャンネル。
-    同じ名前のチャンネルが他にもある場合に備え、マッチングルームのカテゴリの中にあるものを優先する。
+    どのカテゴリに置いてもよい（例：「🤝マッチング」カテゴリ）。
+    同じ名前のチャンネルが複数ある場合は、マッチングルーム一覧のカテゴリの中にあるものを優先し、
+    それ以外はサイドバーで上にあるものを使う。
     """
     candidates = [c for c in guild.text_channels if c.name == MATCH_ROOM_CHANNEL_NAME]
+    if not candidates:
+        return None
     for channel in candidates:
         if channel.category is not None and _is_match_category(channel.category):
             return channel
-    return None
+    return candidates[0]
 
 
 def is_room_parent(channel) -> bool:
-    return (
-        isinstance(channel, discord.TextChannel)
-        and channel.name == MATCH_ROOM_CHANNEL_NAME
-        and channel.category is not None
-        and _is_match_category(channel.category)
-    )
+    return isinstance(channel, discord.TextChannel) and find_room_parent(channel.guild) == channel
 
 
 def _is_admin(member: discord.Member) -> bool:
@@ -149,7 +148,7 @@ async def setup_room_parent(guild: discord.Guild, member_role: discord.Role | No
     channel = find_room_parent(guild)
     if channel is None:
         raise RuntimeError(
-            f"「{MATCH_CATEGORY_NAME}」カテゴリの中に「{MATCH_ROOM_CHANNEL_NAME}」チャンネルが見つかりません。"
+            f"「{MATCH_ROOM_CHANNEL_NAME}」チャンネルが見つかりません。"
         )
     await channel.set_permissions(guild.me, **ROOM_PARENT_BOT_PERMISSIONS)
     await channel.set_permissions(guild.default_role, view_channel=False)
