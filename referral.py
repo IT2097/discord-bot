@@ -38,8 +38,8 @@ STRIPE_WEBHOOK_SECRET  … Webhook の署名シークレット（whsec_...）
 （任意）REFERRAL_LINK_BASE … 紹介リンクの元のURL（標準：https://resense-inc.com/reje/）
 （任意）TRIAL_PLANS … 1週間無料のお試しを付けてよいプランの金額（標準：3300,4400）。
         それ以外のプラン（2,200円など）がお試し中で始まったら、お試しを外してすぐ課金する
-（任意）TRIAL_ONCE_PER_PERSON … 1（標準）なら、前にリジェの契約があった人（同じメールアドレス）の
-        お試しを外してすぐ課金する（お試しは初回のみ）。0 なら確かめない
+（任意）TRIAL_ONCE_PER_PERSON … 1（標準）なら、前に同じサービスの契約があった人（同じメールアドレス）の
+        お試しを外してすぐ課金する（お試しは初回のみ）。リジェとDFS Collectiveは別々に数える。0 なら確かめない
 
 【1週間無料のお試し（料金表の設定は Stripe 側）】
 ・料金表は5つ：スタンダード／アフィリエイト／アフィリエイト（7日間無料）／プレミアム／プレミアム（7日間無料）。
@@ -526,7 +526,11 @@ def _plan_amount(subscription) -> int:
 
 
 def _had_previous_subscription(subscription) -> bool:
-    """同じ人（同じ顧客・同じメールアドレス）に、この契約より前のリジェの契約があるか。"""
+    """
+    同じ人（同じ顧客・同じメールアドレス）に、この契約より前の「同じサービス」の契約があるか。
+    リジェの契約ならリジェの契約だけ、DFS Collective などリジェ以外の契約ならリジェ以外の契約だけを数える。
+    """
+    other_service = _is_other_service(subscription)
     customer = _customer(subscription["customer"])
     customer_ids = {customer["id"]}
     email = _get(customer, "email", default="")
@@ -534,7 +538,7 @@ def _had_previous_subscription(subscription) -> bool:
         customer_ids |= {c["id"] for c in _stripe().Customer.list(email=email, limit=20).auto_paging_iter()}
     for customer_id in customer_ids:
         for other in _stripe().Subscription.list(customer=customer_id, status="all", limit=50).auto_paging_iter():
-            if other["id"] == subscription["id"] or _is_other_service(other):
+            if other["id"] == subscription["id"] or _is_other_service(other) != other_service:
                 continue
             if _get(other, "status") in ("incomplete", "incomplete_expired"):
                 continue  # 申し込みの途中でやめたものは数えない
@@ -546,20 +550,24 @@ def enforce_trial_rules(subscription):
     """
     お試し中で始まった契約が、お試しの対象か確かめる。対象外ならお試しを外して、すぐ課金する。
     ・お試しを付けてよいのは TRIAL_PLAN_AMOUNTS のプランだけ（2,200円のスタンダードは対象外）
-    ・TRIAL_ONCE_PER_PERSON なら、前にリジェの契約があった人は対象外（お試しは初回のみ）
+    ・TRIAL_ONCE_PER_PERSON なら、前に同じサービスの契約があった人は対象外（お試しは初回のみ）
+      リジェはリジェの契約、DFS Collective などリジェ以外はリジェ以外の契約で数える
+      （リジェ以外は、プランの金額の決まりは当てない。無料期間は Stripe の Payment Link 側で付けている）
     何度呼んでも同じ結果になる。最新の契約を返す。
     """
     subscription = _stripe().Subscription.retrieve(subscription["id"])
-    if _get(subscription, "status") != "trialing" or _is_other_service(subscription):
+    if _get(subscription, "status") != "trialing":
         return subscription
+    other_service = _is_other_service(subscription)
     if _get(subscription, "metadata", "trial_checked", default=""):
         return subscription  # 確かめ済み
     reason = ""
     amount = _plan_amount(subscription)
-    if amount not in TRIAL_PLAN_AMOUNTS:
+    if not other_service and amount not in TRIAL_PLAN_AMOUNTS:
         reason = f"お試し対象外のプラン（月{amount:,}円）"
     elif TRIAL_ONCE_PER_PERSON and _had_previous_subscription(subscription):
-        reason = "前にリジェの契約がある（お試しは初回のみ）"
+        service = "DFS Collective などリジェ以外のサービス" if other_service else "リジェ"
+        reason = f"前に{service}の契約がある（お試しは初回のみ）"
     if reason:
         print(f"お試しを外してすぐ課金します（{subscription['id']}）：{reason}")
         return _stripe().Subscription.modify(
