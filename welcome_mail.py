@@ -3,6 +3,7 @@ Stripe で決済が完了したお客さんに、お礼と「ご契約内容の�
 
 ・リジェコミュニティ（月2,200／3,300／4,400円）なら差出人「リジェコミュニティ」、Discordサーバーの参加URLを載せる
 ・DFS Collective（月2,999円など OTHER_SERVICE_AMOUNTS の金額）なら差出人「DFS Collective」
+・どちらも、7日間無料のお試しで始まった申し込みなら、無料期間の終了日と引き落としの案内を載せる
 ・どちらかは決済金額で見分ける
 ・送信は Resend（https://resend.com）の API を使う。RESEND_API_KEY が無ければ何もしない
 
@@ -94,15 +95,31 @@ def _reje_mail(name: str, amount: int, trial_end: int | None = None) -> tuple[st
     return subject, "リジェコミュニティ", lines
 
 
-def _dfs_mail(name: str, amount: int) -> tuple[str, str, list[str]]:
-    """DFS Collective のお礼メール（先方の文面 2026-12-03）。フッターも DFS 専用なので、これだけで完結する。"""
+def _dfs_mail(name: str, amount: int, trial_end: int | None = None) -> tuple[str, str, list[str]]:
+    """
+    DFS Collective のお礼メール（先方の文面 2026-12-03）。フッターも DFS 専用なので、これだけで完結する。
+    trial_end があれば7日間無料のお試しで始まった申し込みなので、無料期間と引き落とし日の案内を加える。
+    """
+    end = _date_jp(trial_end) if trial_end else ""
     lines = [
         f"{name} 様" if name else "お客様",
         "",
         "このたびは「DFS Collective」にご入会いただき、誠にありがとうございます。",
         "",
-        "お申し込みおよびお支払いが正常に完了いたしました。",
+        ("お申し込みおよびクレジットカードのご登録が正常に完了いたしました。" if trial_end
+         else "お申し込みおよびお支払いが正常に完了いたしました。"),
         "",
+    ]
+    if trial_end:
+        lines += [
+            "■ 無料お試し期間",
+            "",
+            f"{end}まで無料でご利用いただけます。",
+            f"{end}に、ご登録のクレジットカードから初回の月額料金を自動でお引き落としします。",
+            "お試し期間中にご解約いただいた場合、料金はかかりません。",
+            "",
+        ]
+    lines += [
         "■ ご入会後のお手続き【重要】",
         "",
         "会員確認および今後のご案内のため、以下のお手続きをお願いいたします。",
@@ -120,11 +137,13 @@ def _dfs_mail(name: str, amount: int) -> tuple[str, str, list[str]]:
         "・プラン：DFS Collective 月額会員プラン",
         f"・月額料金：{_yen(amount)}（税込）",
         "・お支払い方法：クレジットカード",
-        "・契約形態：毎月の自動更新",
+        "・契約形態：" + ("無料お試し期間の終了後、毎月の自動更新" if trial_end else "毎月の自動更新"),
         "",
         "ご契約内容に誤りがないか、ご確認をお願いいたします。",
         "",
-        "解約はいつでも可能です。次回更新日の前日までにお手続きください。",
+        "解約はいつでも可能です。"
+        + ("料金がかからないようにするには、お試し期間の終了日の前日までにお手続きください。" if trial_end
+           else "次回更新日の前日までにお手続きください。"),
         "",
         "DFS Collectiveを通じて、新たな知識や学び、可能性を広げていただければ幸いです。",
         "",
@@ -140,7 +159,9 @@ def _dfs_mail(name: str, amount: int) -> tuple[str, str, list[str]]:
         "※本メールは決済完了後に自動送信しております。",
         "※お心当たりのない場合は、お手数ですがお問い合わせください。",
     ]
-    return "【DFS Collective】ご入会ありがとうございます（ご契約内容のご確認）", "DFS Collective", lines
+    subject = ("【DFS Collective】お申し込みありがとうございます（無料お試し期間のご案内）" if trial_end
+               else "【DFS Collective】ご入会ありがとうございます（ご契約内容のご確認）")
+    return subject, "DFS Collective", lines
 
 
 def _footer(trial: bool = False) -> list[str]:
@@ -188,7 +209,7 @@ def build(session, other_service_amounts: set[int], amount: int | None = None, t
     name = ((details.get("name") if hasattr(details, "get") else "") or "").strip()
     amount = int(amount or get("amount_total") or 0)
     if amount in other_service_amounts:
-        subject, sender, lines = _dfs_mail(name, amount)
+        subject, sender, lines = _dfs_mail(name, amount, trial_end)
     else:
         subject, sender, lines = _reje_mail(name, amount, trial_end)
     if sender == "リジェコミュニティ":
