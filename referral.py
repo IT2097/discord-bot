@@ -13,6 +13,7 @@
    ・invoice.paid              → 「紹介報酬」：紹介された人が払った月ごとに1行（付与は翌月末）
                                   ／「売上明細」：リジェの支払いごとに1行（sales.py）
    ・charge.refunded           → 「売上明細」の返金額（sales.py）
+   ・invoice.payment_failed    → 「決済失敗」：2ヶ月目以降の支払いでカード決済ができなかった請求（payment_failures.py）
 4. 定期処理で、付与日（支払った月の翌月末）が来た報酬を、紹介者の Stripe の残高に
    クレジットとして入れる（＝次回の会費から自動で差し引かれる）。
    ただし、クレジットは「次回の会費1回分」までにする。会費を超える分は「振込集計」シートに
@@ -415,6 +416,9 @@ def handle_webhook(payload: bytes, signature: str) -> tuple[str, int]:
                 import sales
 
                 sales.record_invoice(obj)
+                _record_payment_failure(obj)  # 決済に失敗したあと払われたら、「決済失敗」の行を更新
+            elif kind == "invoice.payment_failed":
+                _record_payment_failure(obj)
             elif kind == "charge.refunded":
                 import sales
 
@@ -425,6 +429,16 @@ def handle_webhook(payload: bytes, signature: str) -> tuple[str, int]:
         traceback.print_exception(type(error), error, error.__traceback__)
         return "error", 500
     return "ok", 200
+
+
+def _record_payment_failure(invoice):
+    """「決済失敗」シート（payment_failures.py）。書けなくても他の記録の処理は失敗にしない。"""
+    try:
+        import payment_failures
+
+        payment_failures.record_invoice(invoice)
+    except Exception as error:  # noqa: BLE001
+        print(f"決済失敗の記録でエラー：{error}")
 
 
 def _send_welcome_mail(session):
