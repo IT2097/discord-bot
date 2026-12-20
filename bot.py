@@ -17,6 +17,7 @@ import forum_request
 import channel_billing
 import referral
 import sales
+import payment_failures
 import referral_views
 import inquiry
 import guide
@@ -1744,6 +1745,10 @@ async def grant_referral_rewards():
         await asyncio.to_thread(sales.rebuild_monthly)
     except Exception as error:  # noqa: BLE001
         print(f"月別売上の更新でエラー：{error}")
+    try:  # 「決済失敗」の未払いの行の状態（再試行で払われた・解約になった など）を読み直す
+        await asyncio.to_thread(payment_failures.refresh_unpaid)
+    except Exception as error:  # noqa: BLE001
+        print(f"決済失敗の更新でエラー：{error}")
 
 
 @bot.command(name="紹介パネル設置")
@@ -2362,6 +2367,52 @@ async def show_sales(ctx: commands.Context, month: str = ""):
     text = "💴 **リジェの売上**\n" + "\n\n".join(sales.describe_month(m) for m in targets)
     text += f"\n\n（くわしくはスプレッドシートの「{sales.SHEET_MONTHLY}」「{sales.SHEET_SALES}」。Stripeの手数料は含みません）"
     await ctx.send(text[:1900])
+
+
+@bot.command(name="決済失敗同期")
+@is_admin()
+async def sync_payment_failures(ctx: commands.Context, since: str = ""):
+    """
+    Stripe の請求書を読み直して、2ヶ月目以降の支払いで決済できなかった人の一覧
+    （スプレッドシートの「決済失敗」）を作り直す管理者向けコマンド。
+    使い方：!決済失敗同期（すべて）／!決済失敗同期 2026-01（その月からの請求書だけ読み直す）
+    ふだんは決済に失敗するたびに自動で記録されるので、最初の1回と、記録が漏れたときに使う。
+    """
+    if not referral.is_configured():
+        await ctx.send("RailwayのVariablesに STRIPE_API_KEY が設定されていません。")
+        return
+    start = None
+    if since:
+        try:
+            start = datetime.strptime(since.strip(), "%Y-%m").replace(tzinfo=referral.JST)
+        except ValueError:
+            await ctx.send("月は `2026-01` の形で指定してください（例：`!決済失敗同期 2026-01`）。")
+            return
+    await ctx.send("Stripeの請求書を読み込んでいます…（請求書が多いと数分かかります）")
+    try:
+        result = await asyncio.to_thread(payment_failures.sync_all, start)
+    except Exception as error:  # noqa: BLE001
+        await ctx.send(f"⚠️ エラーが発生しました：{error}")
+        return
+    await ctx.send(
+        f"✅ 請求書 {result['checked']} 件を確認し、「{payment_failures.SHEET_FAILURES}」シートを作り直しました"
+        f"（決済失敗 {result['rows']} 件、うちいま未払い {result['unpaid']} 件）。"
+    )
+
+
+@bot.command(name="決済失敗")
+@is_admin()
+async def show_payment_failures(ctx: commands.Context):
+    """いま未払い（Stripeが再試行中）の人を表示する管理者向けコマンド。使い方：!決済失敗"""
+    try:
+        await asyncio.to_thread(payment_failures.refresh_unpaid)
+        rows = await asyncio.to_thread(payment_failures.unpaid_rows)
+    except Exception as error:  # noqa: BLE001
+        await ctx.send(f"⚠️ エラーが発生しました：{error}")
+        return
+    text = "💳 **2ヶ月目以降の支払いで、決済できていない人**\n" + payment_failures.describe_unpaid(rows)
+    text += f"\n\n（くわしい理由や、払われた人も含めた履歴はスプレッドシートの「{payment_failures.SHEET_FAILURES}」）"
+    await ctx.send(text[:1900], allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.command(name="チャンネル数")
