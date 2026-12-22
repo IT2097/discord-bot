@@ -17,6 +17,7 @@ import forum_request
 import channel_billing
 import referral
 import sales
+import server_structure
 import payment_failures
 import referral_views
 import inquiry
@@ -2448,6 +2449,52 @@ async def count_channels(ctx: commands.Context):
     await ctx.send("\n".join(lines))
 
 
+# ---------------------------------------------------------------------------
+# サーバー構成の書き出し（カテゴリ・チャンネル・ロール・権限。仕組みは server_structure.py）
+# ---------------------------------------------------------------------------
+
+async def _export_server_structure(guild: discord.Guild) -> dict[str, list[list]]:
+    tables = server_structure.build_tables(guild, match_views._is_match_category)
+    await asyncio.to_thread(server_structure.write_tables, tables)
+    return tables
+
+
+@tasks.loop(hours=24)
+async def export_server_structure():
+    """1日1回（とbotの起動時）、サーバーの構成を専用のスプレッドシートに書き出す。"""
+    guild_id = os.getenv("GUILD_ID")
+    guild = bot.get_guild(int(guild_id)) if guild_id else None
+    if guild is None:
+        return
+    try:
+        await _export_server_structure(guild)
+    except Exception as error:  # noqa: BLE001 - 定期処理が止まらないようにログだけ残す
+        print(f"サーバー構成の書き出しでエラー：{error}")
+
+
+@bot.command(name="構成出力")
+@is_admin()
+async def export_structure_command(ctx: commands.Context):
+    """サーバーの構成（チャンネル・ロール・権限）を、今すぐスプレッドシートに書き出す管理者向けコマンド。"""
+    if os.getenv("GUILD_ID") and str(ctx.guild.id) != os.getenv("GUILD_ID"):
+        await ctx.send("⚠️ このサーバーは書き出しの対象ではありません（GUILD_ID と違うサーバーです）。")
+        return
+    try:
+        tables = await _export_server_structure(ctx.guild)
+    except server_structure.NotSharedError as error:
+        await ctx.send(
+            "⚠️ 書き出し先のスプレッドシートが、botに共有されていません。\n"
+            f"次のメールアドレスを「編集者」で共有してから、もう一度 `!構成出力` を実行してください。\n`{error.email}`"
+        )
+        return
+    except Exception as error:  # noqa: BLE001
+        await ctx.send(f"⚠️ サーバー構成の書き出しに失敗しました：{str(error)[:1500]}")
+        return
+    await ctx.send(
+        f"✅ サーバー構成を書き出しました（チャンネル{len(tables['チャンネル']) - 1}件・ロール{len(tables['ロール']) - 1}件）"
+    )
+
+
 class NameModal(discord.ui.Modal, title="名前を登録"):
     """
     「名前を登録する」ボタンを押すと開くフォーム。姓・名を入力してもらい、
@@ -3672,6 +3719,8 @@ async def on_ready():
         grant_referral_rewards.start()
     if referral.is_configured() and not remove_expired_channels.is_running():
         remove_expired_channels.start()
+    if server_structure.is_configured() and not export_server_structure.is_running():
+        export_server_structure.start()
 
     # 「マッチングルーム」チャンネルの使い方の案内に、一覧ボタンを付ける（すでに付いていれば何もしない）
     guild_id = os.getenv("GUILD_ID")
