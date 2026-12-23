@@ -39,6 +39,18 @@ def is_configured() -> bool:
     return bool(RESEND_API_KEY)
 
 
+def _get(obj, key, default=None):
+    """
+    Stripe のデータから値を取り出す。
+    stripe ライブラリ 15 以降のデータは辞書ではなく .get() が使えないため、[] で取り出す。
+    """
+    try:
+        value = obj[key]
+    except (KeyError, TypeError):
+        return default
+    return default if value is None else value
+
+
 def _yen(amount: int) -> str:
     return f"{amount:,}円"
 
@@ -199,15 +211,14 @@ def build(session, other_service_amounts: set[int], amount: int | None = None, t
     amount … プランの月額（お試し中は決済金額が 0円 なので、契約から取った月額を渡す。None なら決済金額）
     trial_end … 無料お試しの終わり（UNIXtime）。お試しでなければ None
     """
-    get = session.get if hasattr(session, "get") else (lambda k, d=None: getattr(session, k, d))
-    if get("status") not in (None, "complete"):
+    if _get(session, "status") not in (None, "complete"):
         return None
-    details = get("customer_details") or {}
-    email = (details.get("email") if hasattr(details, "get") else None) or get("customer_email")
+    details = _get(session, "customer_details")
+    email = _get(details, "email") or _get(session, "customer_email")
     if not email:
         return None
-    name = ((details.get("name") if hasattr(details, "get") else "") or "").strip()
-    amount = int(amount or get("amount_total") or 0)
+    name = _get(details, "name", "").strip()
+    amount = int(amount or _get(session, "amount_total") or 0)
     if amount in other_service_amounts:
         subject, sender, lines = _dfs_mail(name, amount, trial_end)
     else:
@@ -227,12 +238,14 @@ def build(session, other_service_amounts: set[int], amount: int | None = None, t
 def send_for_checkout(session, other_service_amounts: set[int], amount: int | None = None,
                       trial_end: int | None = None) -> None:
     """決済完了（checkout.session.completed）でお礼メールを送る。同じ申し込みには1回だけ。"""
+    session_id = _get(session, "id", "")
     if not is_configured():
+        print(f"お礼メールを送りませんでした（{session_id}）：RESEND_API_KEY が設定されていません")
         return
     mail = build(session, other_service_amounts, amount=amount, trial_end=trial_end)
     if mail is None:
+        print(f"お礼メールを送りませんでした（{session_id}）：申し込みが完了していないか、メールアドレスがありません")
         return
-    session_id = session.get("id") if hasattr(session, "get") else getattr(session, "id", "")
     res = requests.post(
         "https://api.resend.com/emails",
         json=mail,
