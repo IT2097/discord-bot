@@ -191,6 +191,28 @@ def _get(obj, *keys, default=None):
 # スプレッドシート
 # ---------------------------------------------------------------------------
 
+# Googleスプレッドシートの「1分あたりの回数の上限」（エラー429）に当たったときに、待ってやり直す秒数
+_QUOTA_WAITS = (5, 10, 20, 30, 30, 30)
+
+
+class _QuotaRetryClient(gspread.HTTPClient):
+    """
+    回数の上限（429）に当たったら、少し待って同じ操作をやり直す。
+    429 は何も書き込まれずに断られた返事なので、やり直しても二重に書き込まれない（ほかのエラーはやり直さない）。
+    """
+
+    def request(self, *args, **kwargs):
+        for wait in _QUOTA_WAITS:
+            try:
+                return super().request(*args, **kwargs)
+            except gspread.exceptions.APIError as error:
+                if error.response.status_code != 429:
+                    raise
+                print(f"スプレッドシートの回数の上限に当たったため、{wait}秒待ってやり直します。")
+                time.sleep(wait)
+        return super().request(*args, **kwargs)
+
+
 def _sheet(name: str) -> gspread.Worksheet:
     with _lock:
         if name in _sheets:
@@ -200,7 +222,7 @@ def _sheet(name: str) -> gspread.Worksheet:
         if not raw_json or not spreadsheet_id:
             raise RuntimeError("GOOGLE_SERVICE_ACCOUNT_JSON / SPREADSHEET_ID が設定されていません。")
         creds = Credentials.from_service_account_info(json.loads(raw_json, strict=False), scopes=_SCOPES)
-        spreadsheet = gspread.authorize(creds).open_by_key(spreadsheet_id)
+        spreadsheet = gspread.authorize(creds, http_client=_QuotaRetryClient).open_by_key(spreadsheet_id)
         try:
             sheet = spreadsheet.worksheet(name)
         except gspread.exceptions.WorksheetNotFound:

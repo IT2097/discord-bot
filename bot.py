@@ -2087,6 +2087,11 @@ def _name_keys(text: str) -> set[str]:
     return {"".join(tokens), "".join(reversed(tokens))}
 
 
+# まとめて結び付けるとき、1件ごとに空ける秒数。
+# 1件につきスプレッドシートを何回も読む（Stripeからの知らせの分も含む）ので、1分60回の上限を超えないようにする
+BULK_LINK_INTERVAL_SECONDS = 8
+
+
 class BulkLinkView(discord.ui.View):
     """「!契約一括紐付け」の確認ボタン（コマンドを打った管理者だけが押せる）。"""
 
@@ -2103,9 +2108,15 @@ class BulkLinkView(discord.ui.View):
 
     @discord.ui.button(label="結び付ける", style=discord.ButtonStyle.primary)
     async def run(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(content=interaction.message.content + "\n\n⏳ 結び付けています…", view=None)
+        await interaction.response.edit_message(
+            content=interaction.message.content
+            + f"\n\n⏳ 結び付けています…（{len(self.pairs)}件。1件あたり10秒ほどかかります）",
+            view=None,
+        )
         done, failed = 0, []
-        for row, member in self.pairs:
+        for number, (row, member) in enumerate(self.pairs):
+            if number:
+                await asyncio.sleep(BULK_LINK_INTERVAL_SECONDS)
             try:
                 await asyncio.to_thread(
                     referral.link_discord, row["StripeサブスクリプションID"], str(member.id), False
@@ -2119,8 +2130,12 @@ class BulkLinkView(discord.ui.View):
             failed.append(f"・入力シートへの書き写し：{error}")
         message = f"✅ {done}件の契約をDiscordと結び付けました。プランのロールも合わせ、入力シートにも契約の情報を書きました。"
         if failed:
-            message += f"\n⚠️ 失敗：{len(failed)}件\n" + "\n".join(failed)
-        await interaction.followup.send(message[:1900])
+            message += (
+                f"\n⚠️ 失敗：{len(failed)}件（少し待って、もう一度 `!契約一括紐付け` を打つと残りをやり直せます）\n"
+                + "\n".join(failed)
+            )
+        # 件数が多いと15分を超えてボタンへの返信ができなくなるので、チャンネルに直接送る
+        await interaction.channel.send(message[:1900], allowed_mentions=discord.AllowedMentions.none())
 
     @discord.ui.button(label="やめる", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
