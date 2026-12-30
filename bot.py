@@ -19,6 +19,7 @@ import referral
 import sales
 import server_structure
 import payment_failures
+import unpaid_members
 import referral_views
 import inquiry
 import guide
@@ -2416,6 +2417,62 @@ async def show_payment_failures(ctx: commands.Context):
     await ctx.send(text[:1900], allowed_mentions=discord.AllowedMentions.none())
 
 
+async def _update_unpaid_members(guild: discord.Guild) -> dict:
+    """「会員」ロールの人とStripeの契約を照らし合わせて、「未決済者」シートを作り直す。"""
+    role = discord.utils.get(guild.roles, name=MEMBER_ROLE_NAME)
+    if role is None:
+        raise RuntimeError(f"「{MEMBER_ROLE_NAME}」という名前のロールが見つかりませんでした。")
+    if not guild.chunked:
+        await guild.chunk()  # 全員を読み込んでから照らし合わせる
+    sheet_members = await asyncio.to_thread(sheets_client.get_members)
+    sheet_names = {m["discord_id"]: m["name"] for m in sheet_members}
+    members = []
+    for member in role.members:
+        if member.bot:
+            continue
+        sheet_name = sheet_names.get(str(member.id), "")
+        members.append({
+            "id": str(member.id),
+            "name": sheet_name or member.display_name,
+            "display_name": member.display_name,
+            "username": member.name,
+            "names": [n for n in (sheet_name, member.display_name, member.global_name, member.name) if n],
+        })
+    return await asyncio.to_thread(unpaid_members.update, members, _name_keys)
+
+
+@tasks.loop(hours=6)
+async def refresh_unpaid_members():
+    """6時間ごと（とbotの起動時）に、「未決済者」シートを作り直す。"""
+    guild_id = os.getenv("GUILD_ID")
+    guild = bot.get_guild(int(guild_id)) if guild_id else None
+    if guild is None:
+        return
+    try:
+        await _update_unpaid_members(guild)
+    except Exception as error:  # noqa: BLE001 - 定期処理が止まらないようにログだけ残す
+        print(f"未決済者の更新でエラー：{error}")
+
+
+@bot.command(name="未決済者")
+@is_admin()
+async def show_unpaid_members(ctx: commands.Context):
+    """
+    「会員」ロールがあるのにStripeの決済が確認できない人を、スプレッドシートの「未決済者」にまとめる管理者向けコマンド。
+    ふだんは6時間ごとに自動で更新されるので、今すぐ最新にしたいときに使う。
+    """
+    if not referral.is_configured():
+        await ctx.send("RailwayのVariablesに STRIPE_API_KEY が設定されていません。")
+        return
+    await ctx.send("「会員」ロールの人と、Stripeの契約を照らし合わせています…")
+    try:
+        result = await _update_unpaid_members(ctx.guild)
+    except Exception as error:  # noqa: BLE001
+        await ctx.send(f"⚠️ エラーが発生しました：{error}")
+        return
+    await ctx.send(unpaid_members.describe(result))
+
+
 @bot.command(name="チャンネル数")
 @is_admin()
 async def count_channels(ctx: commands.Context):
@@ -3719,6 +3776,8 @@ async def on_ready():
         grant_referral_rewards.start()
     if referral.is_configured() and not remove_expired_channels.is_running():
         remove_expired_channels.start()
+    if referral.is_configured() and not refresh_unpaid_members.is_running():
+        refresh_unpaid_members.start()
     if server_structure.is_configured() and not export_server_structure.is_running():
         export_server_structure.start()
 
