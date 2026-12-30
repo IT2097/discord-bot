@@ -11,6 +11,7 @@ Discordの中にいるのに、Stripeの決済がされていない会員の一�
 ・契約中の人（解約予定でも、支払い済みの期間が残っている人を含む）
 ・無料お試し中の人（まだ支払い日が来ていない）
 ・「紹介コード」シートの「会費免除」に「はい」などが入っている人
+・HIDDEN_IDS に書いてある人（運営の判断で載せない人）
 DFS Collective など、リジェ以外の契約だけの人は、リジェの決済が無いので載せる。
 
 【区分】
@@ -30,6 +31,12 @@ import referral
 from referral import _get, _lock, _now_text, _rows, _sheet, _stripe
 
 SHEET_UNPAID = "未決済者"
+
+# 運営の判断で、このシートに載せない人の DiscordID（会費免除とは別。ほかの機能には影響しない）
+HIDDEN_IDS = {
+    "1553021286786277426",
+    "970480100703338527",
+}
 
 HEADERS = [
     "区分", "名前", "Discordの表示名", "Discordのユーザー名", "DiscordID", "プラン", "契約の状態",
@@ -197,7 +204,7 @@ def _write(rows: list[dict]):
 def update(members: list[dict], name_keys) -> dict:
     """
     「未決済者」シートを作り直す。members は「会員」ロールを持つ人（bot を除く）の一覧。
-    戻り値：{"members": 会員の人数, "exempt": 会費免除の人数, "rows": 載せた行}
+    戻り値：{"members": 会員の人数, "exempt": 会費免除の人数, "hidden": 載せない設定の人数, "rows": 載せた行}
     """
     if not members:
         # Discordの読み込みに失敗したときに、シートを空にしてしまわないように
@@ -205,8 +212,11 @@ def update(members: list[dict], name_keys) -> dict:
     with _lock:
         codes = {r["DiscordID"]: r for r in _rows(referral.SHEET_CODES) if r["DiscordID"]}
     contracts = load_contracts()
-    rows, exempt = [], 0
+    rows, exempt, hidden = [], 0, 0
     for member in members:
+        if member["id"] in HIDDEN_IDS:
+            hidden += 1
+            continue
         code_row = codes.get(member["id"])
         if referral.is_exempt(code_row):
             exempt += 1
@@ -220,7 +230,7 @@ def update(members: list[dict], name_keys) -> dict:
         rows.append(row)
     rows.sort(key=lambda r: (KINDS.index(r["区分"]), r["名前"]))
     _write(rows)
-    return {"members": len(members), "exempt": exempt, "rows": rows}
+    return {"members": len(members), "exempt": exempt, "hidden": hidden, "rows": rows}
 
 
 def describe(result: dict) -> str:
@@ -230,5 +240,7 @@ def describe(result: dict) -> str:
     lines += [f"・{kind}：{count}人" for kind in KINDS if (count := sum(r["区分"] == kind for r in rows))]
     if result["exempt"]:
         lines.append(f"（会費免除の {result['exempt']}人は除いています）")
+    if result["hidden"]:
+        lines.append(f"（載せない設定の {result['hidden']}人は除いています）")
     lines.append(f"一覧はスプレッドシートの「{SHEET_UNPAID}」シートにあります。")
     return "\n".join(lines)
