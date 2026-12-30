@@ -6,6 +6,7 @@
    1回目の支払い（申し込み時・お試しが終わって最初の支払い）は載せない。
    失敗したあと、再試行や会員のカード変更で払えた請求書も「今の状態：支払い済み」として残す。
    DFS Collective など、リジェ以外のサービスの請求書も「サービス」の列を分けて載せる。
+   会費免除の人（入力シートの「会費免除」が「はい」など）は載せない。前から載っていた行は、定期処理で消す。
    「メモ」の列だけは手で書き込んでよい（作り直しても残す）。それ以外の列は自動で書き直す。
 
 【更新のタイミング】
@@ -290,6 +291,30 @@ def build_row(invoice) -> dict | None:
     }
 
 
+def _exempt_checker():
+    """
+    「決済失敗」の行が会費免除の人のものかを調べる関数を返す。
+    行に DiscordID が無いときは、「契約者一覧」で契約から DiscordID を探す。
+    """
+    exempt = referral.exempt_members()
+    if not exempt:
+        return lambda row: False
+    linked = {
+        r["StripeサブスクリプションID"]: r["DiscordID"]
+        for r in _rows(referral.SHEET_SUBSCRIBERS) if r["StripeサブスクリプションID"]
+    }
+    return lambda row: (row["DiscordID"] or linked.get(row["StripeサブスクリプションID"], "")) in exempt
+
+
+def _remove_exempt_rows() -> int:
+    """会費免除の人の行を「決済失敗」から消す。消した行の数を返す。"""
+    is_exempt = _exempt_checker()
+    numbers = [r["_row"] for r in _rows(SHEET_FAILURES) if is_exempt(r)]
+    for number in sorted(numbers, reverse=True):  # 行番号がずれないように、下から消す
+        _sheet(SHEET_FAILURES).delete_rows(number)
+    return len(numbers)
+
+
 def record_invoice(invoice) -> bool:
     """
     Webhook 用：請求書の行を追加・更新する。
@@ -306,6 +331,10 @@ def record_invoice(invoice) -> bool:
         row = build_row(_stripe().Invoice.retrieve(invoice["id"]))
         if row is None:
             return False
+        if _exempt_checker()(row):
+            if existing is not None:
+                _sheet(SHEET_FAILURES).delete_rows(existing["_row"])
+            return existing is not None
         if existing is not None:
             row["メモ"] = existing["メモ"]
             _update(SHEET_FAILURES, existing["_row"], row)
@@ -357,6 +386,8 @@ def sync_all(since: datetime | None = None) -> dict:
         if since is not None:  # 読み直さなかった、前からある行は残す
             for invoice_id, row in old.items():
                 new.setdefault(invoice_id, row)
+        is_exempt = _exempt_checker()
+        new = {invoice_id: row for invoice_id, row in new.items() if not is_exempt(row)}
         _write_all(list(new.values()))
         result["rows"] = len(new)
         result["unpaid"] = sum(1 for r in new.values() if r["今の状態"] == STATE_UNPAID)
@@ -364,9 +395,12 @@ def sync_all(since: datetime | None = None) -> dict:
 
 
 def refresh_unpaid() -> int:
-    """定期処理用：まだ払われていない行（と契約の状態）を読み直す。書き換えた行の数を返す。"""
-    changed = 0
+    """
+    定期処理用：会費免除の人の行を消し、まだ払われていない行（と契約の状態）を読み直す。
+    変えた行の数を返す。
+    """
     with _lock:
+        changed = _remove_exempt_rows()
         for row in _rows(SHEET_FAILURES):
             if row["今の状態"] != STATE_UNPAID or not row["Stripe請求書ID"]:
                 continue
