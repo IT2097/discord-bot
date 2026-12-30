@@ -850,7 +850,7 @@ def unlinked_subscribers() -> list[dict]:
         ]
 
 
-def link_by_email(discord_id: str, email: str) -> list[str]:
+def link_by_email(discord_id: str, email: str, mirror: bool = True) -> list[str]:
     """
     メールアドレスでStripeの契約を探して、DiscordIDを結び付ける（前からいる会員用の !契約紐付け）。
     結び付けた契約のプラン名のリストを返す（見つからなければ空）。
@@ -863,7 +863,7 @@ def link_by_email(discord_id: str, email: str) -> list[str]:
         for subscription in _stripe().Subscription.list(customer=customer["id"], status="all", limit=20).auto_paging_iter():
             if _get(subscription, "status") not in _ALIVE_STATUSES:
                 continue
-            link_discord(subscription["id"], discord_id)
+            link_discord(subscription["id"], discord_id, mirror=mirror)
             plans.append(_plan_of_subscription(subscription))
     return plans
 

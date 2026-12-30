@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import asyncio
 import io
+import re
 import threading
 import typing
 from datetime import datetime, timedelta, timezone
@@ -2213,29 +2214,87 @@ async def bulk_link_contracts(ctx: commands.Context):
         )
 
 
+def _parse_link_line(line: str) -> tuple[str, str]:
+    """「@会員 メールアドレス」の1行を（会員, メールアドレス）に分ける（順番は逆でもよい）。読めなければ空文字を返す。"""
+    words = line.split()
+    emails = [w for w in words if re.fullmatch(r"[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+", w)]
+    if len(emails) != 1:
+        return "", ""
+    return " ".join(w for w in words if w != emails[0]), emails[0]
+
+
 @bot.command(name="契約紐付け")
 @is_admin()
-async def link_contract(ctx: commands.Context, member: discord.Member, email: str):
+async def link_contract(ctx: commands.Context, *, text: str = ""):
     """
     前からいる会員のDiscordアカウントと、Stripeの契約を結び付ける管理者向けコマンド。
     結び付けると、プランのロールの自動切り替え・プラン変更ボタン・退出時の解約・チャンネルの追加料金が効く。
     使い方：!契約紐付け @会員 メールアドレス（Stripeに登録したもの）
+    改行して1行に1人ずつ書くと、まとめて結び付ける。
     """
     if not referral.is_configured():
         await ctx.send("RailwayのVariablesに STRIPE_API_KEY が設定されていません。")
         return
-    try:
-        plans = await asyncio.to_thread(referral.link_by_email, str(member.id), email)
-    except Exception as error:  # noqa: BLE001
-        await ctx.send(f"⚠️ エラーが発生しました：{error}")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        await ctx.send(
+            "1行に1人ずつ、会員とStripeのメールアドレスを書いてください。\n"
+            "```\n!契約紐付け\n@会員A a@example.com\n@会員B b@example.com\n```"
+        )
         return
-    if not plans:
-        await ctx.send(f"「{email}」で続いているStripeの契約が見つかりませんでした。メールアドレスを確認してください。")
-        return
-    await ctx.send(
-        f"✅ {member.mention} さんと、Stripeの契約（{'、'.join(plans)}）を結び付けました。プランのロールも合わせました。",
-        allowed_mentions=discord.AllowedMentions.none(),
-    )
+
+    pairs, failed, seen = [], [], {}
+    for line in lines:
+        name, email = _parse_link_line(line)
+        if not name:
+            failed.append(f"・{line}：「@会員 メールアドレス」の形で、1行に1人だけ書いてください")
+            continue
+        try:
+            member = await commands.MemberConverter().convert(ctx, name)
+        except commands.BadArgument:
+            failed.append(f"・{line}：Discordのメンバーが見つかりませんでした")
+            continue
+        owner = seen.setdefault(email.lower(), member.id)
+        if owner != member.id:  # 取り違えのおそれがあるので、2人目は結び付けない
+            failed.append(f"・{line}：同じメールアドレスが、上の行の別の人にも書かれています")
+            continue
+        pairs.append((member, email))
+
+    none = discord.AllowedMentions.none()
+    if len(pairs) > 1:
+        await ctx.send(f"⏳ {len(pairs)}人の契約を結び付けています…（1人あたり10秒ほどかかります）")
+    done = []
+    for number, (member, email) in enumerate(pairs):
+        if number:
+            await asyncio.sleep(BULK_LINK_INTERVAL_SECONDS)
+        try:
+            plans = await asyncio.to_thread(referral.link_by_email, str(member.id), email, False)
+        except Exception as error:  # noqa: BLE001 - 1人失敗しても残りは続ける
+            failed.append(f"・{member.mention} {email}：エラー（{str(error)[:150]}）")
+            continue
+        if plans:
+            done.append(f"・{member.mention}（{'、'.join(plans)}）")
+        else:
+            failed.append(f"・{member.mention} {email}：続いているStripeの契約が見つかりませんでした")
+    if done:
+        try:  # 入力シートへは最後にまとめて書き写す
+            await asyncio.to_thread(referral.mirror_to_input_sheet)
+        except Exception as error:  # noqa: BLE001
+            failed.append(f"・入力シートへの書き写し：エラー（{str(error)[:150]}）")
+
+    result = []
+    if done:
+        result += [f"✅ {len(done)}人の契約を結び付けました。プランのロールも合わせました。", *done]
+    if failed:
+        result += [f"⚠️ 結び付けられなかったもの：{len(failed)}件", *failed]
+    message = ""
+    for line in result:  # Discordの1メッセージ2000文字の上限に合わせて分けて送る
+        line = line[:1900]
+        if message and len(message) + len(line) + 1 > 1900:
+            await ctx.send(message, allowed_mentions=none)
+            message = ""
+        message += ("\n" if message else "") + line
+    await ctx.send(message, allowed_mentions=none)
 
 
 @bot.command(name="チャンネル登録")
