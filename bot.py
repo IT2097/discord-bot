@@ -2544,7 +2544,7 @@ async def show_unpaid_members(ctx: commands.Context):
     except Exception as error:  # noqa: BLE001
         await ctx.send(f"⚠️ エラーが発生しました：{error}")
         return
-    await ctx.send(unpaid_members.describe(result))
+    await ctx.send(unpaid_members.describe(result)[:1900], allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.command(name="チャンネル数")

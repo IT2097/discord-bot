@@ -10,7 +10,7 @@ Discordの中にいるのに、Stripeの決済がされていない会員の一�
 ・「会員」ロールが無い人、bot
 ・契約中の人（解約予定でも、支払い済みの期間が残っている人を含む）
 ・無料お試し中の人（まだ支払い日が来ていない）
-・「紹介コード」シートの「会費免除」に「はい」などが入っている人
+・「入力シート」の「会費免除」に「はい」などが入っている人
 ・HIDDEN_IDS に書いてある人（運営の判断で載せない人）
 DFS Collective など、リジェ以外の契約だけの人は、リジェの決済が無いので載せる。
 
@@ -204,24 +204,25 @@ def _write(rows: list[dict]):
 def update(members: list[dict], name_keys) -> dict:
     """
     「未決済者」シートを作り直す。members は「会員」ロールを持つ人（bot を除く）の一覧。
-    戻り値：{"members": 会員の人数, "exempt": 会費免除の人数, "hidden": 載せない設定の人数, "rows": 載せた行}
+    戻り値：{"members": 会員の人数, "exempt": 会費免除の人の名前（会員以外も含む）,
+              "not_moved": 会費免除を「紹介コード」シートから移せなかった人の名前, "hidden": 載せない設定の人数, "rows": 載せた行}
     """
     if not members:
         # Discordの読み込みに失敗したときに、シートを空にしてしまわないように
         raise RuntimeError("「会員」ロールの人が1人も見つからなかったため、シートを書き換えませんでした。")
     with _lock:
         codes = {r["DiscordID"]: r for r in _rows(referral.SHEET_CODES) if r["DiscordID"]}
+    not_moved = referral.move_exempt_to_input_sheet()
+    exempt = referral.exempt_members(force_refresh=True)
     contracts = load_contracts()
-    rows, exempt, hidden = [], 0, 0
+    rows, hidden = [], 0
     for member in members:
+        if member["id"] in exempt:
+            continue
         if member["id"] in HIDDEN_IDS:
             hidden += 1
             continue
-        code_row = codes.get(member["id"])
-        if referral.is_exempt(code_row):
-            exempt += 1
-            continue
-        email = (code_row or {}).get("Stripeのメールアドレス", "")
+        email = codes.get(member["id"], {}).get("Stripeのメールアドレス", "")
         row = classify({**member, "email": email}, contracts, name_keys)
         if row is None:
             continue
@@ -230,7 +231,8 @@ def update(members: list[dict], name_keys) -> dict:
         rows.append(row)
     rows.sort(key=lambda r: (KINDS.index(r["区分"]), r["名前"]))
     _write(rows)
-    return {"members": len(members), "exempt": exempt, "hidden": hidden, "rows": rows}
+    return {"members": len(members), "exempt": sorted(exempt.values()), "not_moved": not_moved,
+            "hidden": hidden, "rows": rows}
 
 
 def describe(result: dict) -> str:
@@ -239,7 +241,12 @@ def describe(result: dict) -> str:
     lines = [f"💳 「会員」ロールの {result['members']}人のうち、決済を確認できない人：{len(rows)}人"]
     lines += [f"・{kind}：{count}人" for kind in KINDS if (count := sum(r["区分"] == kind for r in rows))]
     if result["exempt"]:
-        lines.append(f"（会費免除の {result['exempt']}人は除いています）")
+        lines.append(f"（会費免除の {len(result['exempt'])}人は除いています：{'、'.join(result['exempt'])}）")
+    if result["not_moved"]:
+        lines.append(
+            f"⚠️ 入力シートに行（DiscordID）が無いため、会費免除を移せなかった人：{'、'.join(result['not_moved'])}"
+            "（今は「紹介コード」シートの設定のまま免除にしています）"
+        )
     if result["hidden"]:
         lines.append(f"（載せない設定の {result['hidden']}人は除いています）")
     lines.append(f"一覧はスプレッドシートの「{SHEET_UNPAID}」シートにあります。")
