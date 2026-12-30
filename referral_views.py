@@ -28,7 +28,7 @@ PANEL_TEXT = (
 
 
 def _member_text(row: dict, summary: dict) -> str:
-    if referral.is_exempt(row):
+    if summary["exempt"]:
         email = "（会費免除のため不要。紹介特典は全額を口座に振り込みます）"
     else:
         email = row.get("Stripeのメールアドレス") or "（未登録：特典を受け取るには登録してください）"

@@ -126,7 +126,7 @@ SHEET_TRANSFERS = "振込集計"
 TRANSFER_UNPAID = "未振込"
 
 _HEADERS = {
-    SHEET_CODES: ["紹介コード", "DiscordID", "名前", "Stripeのメールアドレス", "発行日時", "更新日時", "会費免除"],
+    SHEET_CODES: ["紹介コード", "DiscordID", "名前", "Stripeのメールアドレス", "発行日時", "更新日時"],
     SHEET_REFERRALS: [
         "入会日時", "紹介コード", "紹介者", "紹介者DiscordID", "入会した人", "入会した人のメール",
         "プラン", "StripeサブスクリプションID", "Stripe顧客ID",
@@ -272,13 +272,144 @@ def _update(name: str, row_number: int, item: dict):
 # 紹介コード（Discord のボタンから使う）
 # ---------------------------------------------------------------------------
 
+EXEMPT_HEADER = "会費免除"  # 入力シートの見出し（無ければ、いちばん右に自動で足す）
+_EXEMPT_CACHE_SECONDS = 60  # 紹介特典をまとめて付与するときなどに、1件ごとにシートを読まないように
+_exempt_cache = {"data": None, "fetched_at": 0.0}
+_old_exempt_column_gone = False  # 「紹介コード」シートの古い「会費免除」列が、もう無いことを確かめたか
+
+
+def _is_yes(value) -> bool:
+    return str(value or "").strip().lower() in ("はい", "○", "◯", "yes", "true", "1", "免除")
+
+
+def _cell(row: list, col: int) -> str:
+    return str(row[col]).strip().lstrip("'") if col < len(row) else ""
+
+
+def _input_sheet() -> gspread.Worksheet:
+    return _sheet(SHEET_SUBSCRIBERS).spreadsheet.worksheet(INPUT_SHEET_NAME)
+
+
+def _input_people(values: list[list]) -> dict[str, dict]:
+    """
+    入力シートの DiscordID → {"name": 名前, "rows": その人の行番号}。
+    1人が複数行に分かれていて、DiscordIDが1行にしか無いときは、同じ名前でDiscordIDが空の行もその人の行とする。
+    """
+    import sheets_client
+
+    headers = [str(h).strip() for h in values[0]] if values else []
+    for header in (sheets_client.HEADER_DISCORD_ID, sheets_client.HEADER_NAME):
+        if header not in headers:
+            raise RuntimeError(f"「{INPUT_SHEET_NAME}」に「{header}」の列がありません。")
+    id_col, name_col = headers.index(sheets_client.HEADER_DISCORD_ID), headers.index(sheets_client.HEADER_NAME)
+    people: dict[str, dict] = {}
+    no_id: dict[str, list[int]] = {}
+    for number, row in enumerate(values[1:], start=2):
+        discord_id, name = _cell(row, id_col), _cell(row, name_col)
+        if discord_id:
+            person = people.setdefault(discord_id, {"name": name, "rows": []})
+            person["name"] = person["name"] or name
+            person["rows"].append(number)
+        elif name:
+            no_id.setdefault(name, []).append(number)
+    for person in people.values():
+        person["rows"] += no_id.get(person["name"], [])
+    return people
+
+
+def _old_exempt() -> tuple[int | None, dict[str, str]]:
+    """「紹介コード」シートに古い「会費免除」列が残っていれば（列番号（1始まり）, {DiscordID: 名前}）。"""
+    global _old_exempt_column_gone
+    if _old_exempt_column_gone:
+        return None, {}
+    values = _sheet(SHEET_CODES).get_all_values()
+    headers = [str(h).strip() for h in values[0]] if values else []
+    if EXEMPT_HEADER not in headers:
+        _old_exempt_column_gone = True
+        return None, {}
+    col = headers.index(EXEMPT_HEADER)
+    id_col, name_col = headers.index("DiscordID"), headers.index("名前")
+    return col + 1, {
+        _cell(row, id_col): _cell(row, name_col) for row in values[1:] if _is_yes(_cell(row, col)) and _cell(row, id_col)
+    }
+
+
+def exempt_members(force_refresh: bool = False) -> dict[str, str]:
+    """
+    会費免除の人（入力シートの「会費免除」列に「はい」などが入っている人）の {DiscordID: 名前}。
+    「紹介コード」シートからまだ移せていない人も含める。
+    """
+    with _lock:
+        now = time.time()
+        if force_refresh or _exempt_cache["data"] is None or now - _exempt_cache["fetched_at"] > _EXEMPT_CACHE_SECONDS:
+            values = _input_sheet().get_all_values()
+            headers = [str(h).strip() for h in values[0]] if values else []
+            found = {}
+            if EXEMPT_HEADER in headers:
+                col = headers.index(EXEMPT_HEADER)
+                found = {
+                    discord_id: person["name"] for discord_id, person in _input_people(values).items()
+                    if any(_is_yes(_cell(values[n - 1], col)) for n in person["rows"])
+                }
+            _exempt_cache["data"] = {**_old_exempt()[1], **found}
+            _exempt_cache["fetched_at"] = now
+        return dict(_exempt_cache["data"])
+
+
 def is_exempt(code_row: dict | None) -> bool:
     """
-    会費免除の紹介者か（「紹介コード」シートの「会費免除」列に「はい」などが入っている人）。
+    会費免除の紹介者か（入力シートの「会費免除」列に「はい」などが入っている人）。
     会費を払っていないので Stripe の契約は確かめず、紹介特典は全額を振込にする。
     """
-    value = str((code_row or {}).get("会費免除", "")).strip().lower()
-    return value in ("はい", "○", "◯", "yes", "true", "1", "免除")
+    discord_id = (code_row or {}).get("DiscordID", "")
+    return bool(discord_id) and discord_id in exempt_members()
+
+
+def _ensure_input_columns(sheet: gspread.Worksheet, values: list[list], names: list[str]) -> list[str]:
+    """入力シートに足りない見出しを、いちばん右に足す。足したあとの見出しの一覧を返す。"""
+    headers = [str(h).strip() for h in values[0]]
+    missing = [h for h in names if h not in headers]
+    if missing:
+        last = max(len(headers), max((len(r) for r in values), default=0))
+        headers += [""] * (last - len(headers))
+        if sheet.col_count < last + len(missing):
+            sheet.add_cols(last + len(missing) - sheet.col_count)
+        start = gspread.utils.rowcol_to_a1(1, last + 1)
+        sheet.update(range_name=start, values=[missing], value_input_option="RAW")
+        headers += missing
+    return headers
+
+
+def move_exempt_to_input_sheet() -> list[str]:
+    """
+    入力シートに「会費免除」の列を用意し、「紹介コード」シートの「会費免除」を移す（何度呼んでも結果は同じ）。
+    全員を移せたら、「紹介コード」シートの列を消す。入力シートに行が無くて移せなかった人の名前を返す
+    （その人は「紹介コード」シートの列に残し、会費免除のまま扱う）。
+    """
+    with _lock:
+        sheet = _input_sheet()
+        values = sheet.get_all_values()
+        if not values:
+            return []
+        people = _input_people(values)
+        headers = _ensure_input_columns(sheet, values, [EXEMPT_HEADER])
+        old_col, old = _old_exempt()
+        if old_col is None:
+            return []
+        col = headers.index(EXEMPT_HEADER)
+        updates = [
+            {"range": gspread.utils.rowcol_to_a1(number, col + 1), "values": [["はい"]]}
+            for discord_id in old if discord_id in people
+            for number in people[discord_id]["rows"]
+            if not _is_yes(_cell(values[number - 1], col))
+        ]
+        if updates:
+            sheet.batch_update(updates, value_input_option="RAW")
+        _exempt_cache["data"] = None
+        left = [name or discord_id for discord_id, name in old.items() if discord_id not in people]
+        if not left:
+            _sheet(SHEET_CODES).delete_columns(old_col)
+        return left
 
 
 def referral_link(code: str) -> str:
@@ -728,17 +859,7 @@ def mirror_to_input_sheet(discord_ids: set[str] | None = None) -> int:
         headers = [str(h).strip() for h in values[0]]
         if sheets_client.HEADER_DISCORD_ID not in headers:
             raise RuntimeError(f"「{INPUT_SHEET_NAME}」に「{sheets_client.HEADER_DISCORD_ID}」の列がありません。")
-        # 足りない見出しを、いちばん右に足す
-        missing = [h for h, _ in _MIRROR_COLUMNS if h not in headers]
-        if missing:
-            last = max(len(headers), max((len(r) for r in values), default=0))
-            while last > len(headers):
-                headers.append("")
-            if sheet.col_count < last + len(missing):
-                sheet.add_cols(last + len(missing) - sheet.col_count)
-            start = gspread.utils.rowcol_to_a1(1, last + 1)
-            sheet.update(range_name=start, values=[missing], value_input_option="RAW")
-            headers += missing
+        headers = _ensure_input_columns(sheet, values, [h for h, _ in _MIRROR_COLUMNS])
         id_col = headers.index(sheets_client.HEADER_DISCORD_ID)
         updates = []
         for number, row in enumerate(values[1:], start=2):
@@ -1214,7 +1335,7 @@ def member_summary(discord_id: str) -> dict:
     with _lock:
         mine = get_code_for_member(discord_id)
         if mine is None:
-            return {"referred": 0, "granted": 0, "credit": 0, "transfer": 0, "scheduled": 0, "trial_end": ""}
+            return {"referred": 0, "granted": 0, "credit": 0, "transfer": 0, "scheduled": 0, "trial_end": "", "exempt": False}
         code = mine["紹介コード"]
         referred = sum(1 for r in _rows(SHEET_REFERRALS) if r["紹介コード"] == code)
         rewards = [r for r in _rows(SHEET_REWARDS) if r["紹介コード"] == code]
@@ -1225,4 +1346,5 @@ def member_summary(discord_id: str) -> dict:
         "transfer": sum(int(r["振込"] or 0) for r in rewards if r["状態"] == STATUS_GRANTED),
         "scheduled": sum(int(r["報酬額"] or 0) for r in rewards if r["状態"] == STATUS_SCHEDULED),
         "trial_end": _referrer_trial_end(mine),
+        "exempt": is_exempt(mine),
     }
