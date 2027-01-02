@@ -12,7 +12,8 @@
     承認すると、カテゴリの中にフォーラムができ、主（リクエストした人）だけが投稿を作れる。
     告知は、既存の仕組み（概要と主がそろったら「チャンネル紹介」に自動で告知）がそのまま行う。
 
-リクエストを送れるのは、プレミアムプラン（月額4,400円）のロール（PREMIUM_ROLE_NAME、標準は「🌟」）の人と管理者だけ。
+リクエストを送れるのは、プレミアムプラン（月額4,400円）のロール（PREMIUM_ROLE_NAME、標準は「🌟」）の人だけ。
+管理者も、🌟がなければ送れない（管理者ができるのは承認・却下）。承認のときにも、リクエストした人に🌟があるかを確かめる。
 承認待ちのリクエストは1人1件まで。リクエストは、管理者だけが見られる「リクエスト」チャンネルに届く。
 リクエストの中身は管理者向けメッセージに書いておくので、botが再起動しても承認・却下ボタンはそのまま使える。
 """
@@ -89,8 +90,7 @@ def _premium_role(guild: discord.Guild) -> discord.Role | None:
 
 
 def _can_request(member: discord.Member) -> bool:
-    if _is_admin(member):
-        return True
+    """🌟ロールを持っているか。管理者でも、🌟がなければ作れない。"""
     return any(_norm(r.name) == _norm(PREMIUM_ROLE_NAME) for r in member.roles)
 
 
@@ -514,6 +514,14 @@ class ApproveRequestButton(
             except discord.HTTPException:
                 await interaction.followup.send("リクエストした人がサーバーにいないため、作成しませんでした。", ephemeral=True)
                 return
+
+        if not _can_request(requester):
+            await interaction.followup.send(
+                f"{requester.mention} さんは「{PREMIUM_ROLE_NAME}」ロールを持っていないため、作成しませんでした。"
+                "不要なリクエストは却下してください。",
+                ephemeral=True,
+            )
+            return
 
         target = guild.get_channel(self.target_id)
         try:
